@@ -170,6 +170,12 @@ path to `copilot-bridge.exe`:
   empty = no notification) — the ntfy.sh topic that receives the
   task-finished, question, and task-complete notifications (with the
   mirror URL as their Click link).
+- Loop-guard flag: `-loop-guard` (default `0` = disabled) — on
+  `PreToolUse`, when the last N tool call rounds recorded in the session
+  transcript each contained the current call (same tool, same arguments)
+  at least once, the call is denied and the model is told to vary the
+  call instead of repeating it. The check runs before the auto-approval
+  rules.
 - Auto-approval flag: `-approve-config` (default empty = disabled) — the
   path to a JSON config file with two parts:
   - `servers` — named `/v1/systemone` endpoints, each with `model`, `url`,

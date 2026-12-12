@@ -24,6 +24,12 @@ package main
 // once more after task_complete, which is unnecessary — the tool call
 // itself signals completion.
 //
+// With -loop-guard N (N > 0), a PreToolUse event is denied when the last
+// N tool call rounds recorded in the session transcript each contained
+// the current call (same tool, same arguments) at least once; the deny
+// reason tells the model to vary the call. The check runs before the
+// auto-approval rules.
+//
 // The subcommand ALWAYS exits with status 0: VS Code treats exit code 2
 // as a blocking error (shown to the model) and other non-zero codes as
 // warnings, and a missing bridge must never disrupt the agent. Failures
@@ -46,6 +52,8 @@ import (
 	"os/signal"
 	"path"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -135,17 +143,18 @@ func runHookCommand(args []string) {
 	bridge := fs.String("bridge", "http://127.0.0.1:9527", "bridge HTTP address (the mirror web server)")
 	ntfyTopic := fs.String("ntfy-topic", "", "ntfy.sh topic for the task-finished notification (empty = no notification)")
 	approveCfg := fs.String("approve-config", "", "path to the auto-approval config JSON (servers + rules); empty = disabled")
+	loopGuard := fs.Int("loop-guard", 0, "on PreToolUse, deny the call when the last N tool calls were identical (0 = disabled)")
 	if err := fs.Parse(args); err != nil {
 		os.Exit(0)
 	}
-	slog.Info("hook start", "bridge", *bridge, "ntfy-topic", *ntfyTopic, "approve-config", *approveCfg)
+	slog.Info("hook start", "bridge", *bridge, "ntfy-topic", *ntfyTopic, "approve-config", *approveCfg, "loop-guard", *loopGuard)
 	approve, _ := loadApproveConfig(*approveCfg)
 	// The hook's lifetime is bounded by the process signals: a SIGTERM (or
 	// Ctrl+C) cancels the context, which in turn cancels every in-flight
 	// HTTP request below.
 	ctx, stop := signal.NotifyContext(context.Background(), signals...)
 	defer stop()
-	if err := runHook(ctx, hookParams{Bridge: *bridge, NtfyTopic: *ntfyTopic, Stdin: os.Stdin, Approve: approve}); err != nil {
+	if err := runHook(ctx, hookParams{Bridge: *bridge, NtfyTopic: *ntfyTopic, Stdin: os.Stdin, Approve: approve, LoopGuard: *loopGuard}); err != nil {
 		fmt.Fprintln(os.Stderr, "hook:", err)
 		logHookError(err)
 	}
@@ -169,11 +178,16 @@ func runHookCommand(args []string) {
 // failure, leaves stdout empty so VS Code's own permission flow decides
 // (fail-open). ctx bounds every inner HTTP request: each derives a
 // timeout child context, so a cancelled ctx (e.g. SIGTERM) aborts them.
+//
+// When LoopGuard > 0, the same event is first checked against the session
+// transcript: if the last N tool call rounds each contained the current
+// call, the call is denied with a reason for the model (loop guard).
 type hookParams struct {
 	Bridge    string
 	NtfyTopic string
 	Stdin     io.Reader
 	Approve   approveConfig
+	LoopGuard int
 }
 
 func runHook(ctx context.Context, p hookParams) error {
@@ -207,11 +221,32 @@ func runHook(ctx context.Context, p hookParams) error {
 		fmt.Fprintln(hookStdout, taskCompleteStopOutput)
 	}
 
+	// PreToolUse loop guard: deny the call when the last N tool call
+	// rounds in the session transcript were all identical to it (every
+	// call of every round matches). Runs before the auto-approval so a
+	// denied call never reaches the decision model.
+	loopDenied := false
+	if ev.Name == "PreToolUse" && p.LoopGuard > 0 {
+		rounds, rerr := recentToolRounds(ev.TranscriptPath, p.LoopGuard)
+		if rerr != nil {
+			slog.Info("loop guard: scan error", "err", rerr, "transcript", ev.TranscriptPath)
+		}
+		if loopGuardTrips(rounds, ev.ToolName, ev.ToolInput, p.LoopGuard) {
+			loopDenied = true
+			slog.Info("loop guard: denied", "tool", ev.ToolName, "rounds", len(rounds))
+			emitPermissionDecision("deny", fmt.Sprintf(
+				"Loop guard: the last %d tool call rounds each contained the same %s call with identical arguments. Vary the call or change strategy instead of repeating it.",
+				p.LoopGuard, ev.ToolName))
+		} else {
+			slog.Info("loop guard: ok", "tool", ev.ToolName, "history-rounds", len(rounds), "transcript", ev.TranscriptPath)
+		}
+	}
+
 	// PreToolUse auto-approval via the systemone decision model. Runs
 	// after bridgeHook so an "ask" can carry the mirror URL as its ntfy
 	// Click target. Independent of bridgeErr (a missing bridge must not
-	// block the decision).
-	if ev.Name == "PreToolUse" && len(cfg.Rules) > 0 {
+	// block the decision). Skipped when the loop guard already denied.
+	if ev.Name == "PreToolUse" && !loopDenied && len(cfg.Rules) > 0 {
 		cfg.approveToolCall(ctx, p.NtfyTopic, ev.SessionID, ev.ToolName, ev.ToolInput, mirrorURL)
 	}
 
@@ -618,6 +653,303 @@ func fallback(msg, def string) string {
 		return def
 	}
 	return msg
+}
+
+// transcriptCall is one tool call as recorded in the session transcript
+// (the toolCalls array of a metadata.toolCallRounds entry: name + the
+// arguments as a JSON-encoded string).
+type transcriptCall struct {
+	Name      string
+	Arguments string
+}
+
+// recentToolRounds scans the session transcript and returns up to n tool
+// call rounds, newest first. Each round is the list of tool calls the
+// assistant issued in it (a round may carry several calls). It reads the
+// file backwards via a reverseScanner so a large transcript is not
+// re-read in full, and stops as soon as n rounds are found. Any read/
+// parse problem yields whatever was collected so far (best effort, like
+// lastAssistantText).
+func recentToolRounds(path string, n int) ([][]transcriptCall, error) {
+	if path == "" || n <= 0 {
+		return nil, nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	sc := newReverseScanner(f)
+	col := roundCollector{seen: make(map[string]bool)}
+	var rounds [][]transcriptCall
+	for len(rounds) < n {
+		line, ok := sc.Scan()
+		if !ok {
+			break
+		}
+		col.append(line)
+		rounds = col.rounds(n)
+	}
+	return rounds, nil
+}
+
+// reverseScanner yields the lines of a file newest-first, reading the
+// file backwards in fixed-size chunks so a large file is not read in
+// full. Unconsumed lines are buffered newest-first; when the buffer runs
+// dry the next chunk further back is read. A line spanning a chunk
+// boundary is handled by dropping the leading partial line of each
+// subsequent chunk.
+type reverseScanner struct {
+	f       *os.File
+	pos     int64    // end offset of the next backward chunk (-1 = not started)
+	pending [][]byte // unconsumed lines, newest first
+	done    bool     // the file has been fully consumed
+}
+
+func newReverseScanner(f *os.File) *reverseScanner {
+	return &reverseScanner{f: f, pos: -1}
+}
+
+// Scan returns the next line, newest first, reporting false once the
+// file is exhausted.
+func (s *reverseScanner) Scan() ([]byte, bool) {
+	const chunk = 1 << 20
+	for len(s.pending) == 0 {
+		if s.done {
+			return nil, false
+		}
+		st, err := s.f.Stat()
+		if err != nil {
+			s.done = true
+			return nil, false
+		}
+		readTo := s.pos
+		if readTo < 0 {
+			readTo = st.Size()
+		}
+		if readTo > st.Size() {
+			readTo = st.Size()
+		}
+		if readTo == 0 {
+			s.done = true
+			return nil, false
+		}
+		from := max(readTo-chunk, 0)
+		if _, err := s.f.Seek(from, io.SeekStart); err != nil {
+			s.done = true
+			return nil, false
+		}
+		buf := make([]byte, readTo-from)
+		got, rerr := io.ReadFull(s.f, buf)
+		if rerr != nil && rerr != io.ErrUnexpectedEOF && got == 0 {
+			s.done = true
+			return nil, false
+		}
+		buf = buf[:got]
+		// Drop the leading partial line when this is not the first chunk.
+		rest := buf
+		if from > 0 {
+			if nl := bytes.IndexByte(rest, '\n'); nl >= 0 {
+				rest = rest[nl+1:]
+			}
+		}
+		var lines [][]byte
+		for len(rest) > 0 {
+			var line []byte
+			if nl := bytes.IndexByte(rest, '\n'); nl >= 0 {
+				line, rest = rest[:nl], rest[nl+1:]
+			} else {
+				line, rest = rest, nil
+			}
+			lines = append(lines, line)
+		}
+		// lines are oldest-first within the chunk; push newest-first.
+		for _, line := range slices.Backward(lines) {
+			s.pending = append(s.pending, line)
+		}
+		if from == 0 {
+			s.done = true
+		} else {
+			s.pos = from
+		}
+	}
+	line := s.pending[0]
+	s.pending = s.pending[1:]
+	return line, true
+}
+
+// roundCollector gathers tool calls per assistant round across the lines
+// scanned so far. The copilot 0.78+ transcript is an event log: each
+// "tool.execution_start" event carries the tool call, and the round it
+// belongs to is the assistant.turn_start that most recently precedes it
+// (keyed by its turnId). An older shape is also handled:
+// metadata.toolCallRounds entries with "toolCalls":[...] arrays.
+type roundCollector struct {
+	seen    map[string]bool             // toolCallIds already recorded
+	byTurn  map[string][]transcriptCall // turnId -> calls, insertion ordered
+	order   []string                    // turnIds, first-seen order (newest first)
+	pending []transcriptCall            // calls since the last turn_start (newest first)
+}
+
+// append folds one transcript line into the collector. Lines arrive
+// newest-first, so an event-log tool call is buffered in pending until
+// the assistant.turn_start that opens its round is reached; that event
+// then flushes pending as one round.
+func (c *roundCollector) append(line []byte) {
+	if bytes.Contains(line, []byte(`"type":"tool.execution_start"`)) {
+		c.appendEvent(line)
+		return
+	}
+	if bytes.Contains(line, []byte(`"type":"assistant.turn_start"`)) {
+		c.closeTurn(line)
+		return
+	}
+	c.appendOld(line)
+}
+
+// closeTurn flushes the buffered calls as the round opened by the
+// assistant.turn_start event carried in line.
+func (c *roundCollector) closeTurn(line []byte) {
+	var ev struct {
+		Data struct {
+			TurnId string `json:"turnId"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(line, &ev) != nil || len(c.pending) == 0 {
+		return
+	}
+	for _, call := range c.pending {
+		c.add(ev.Data.TurnId, call)
+	}
+	c.pending = nil
+}
+
+// appendEvent buffers one tool.execution_start event's call.
+func (c *roundCollector) appendEvent(line []byte) {
+	var ev struct {
+		Data struct {
+			ToolCallId string         `json:"toolCallId"`
+			ToolName   string         `json:"toolName"`
+			Arguments  jsontext.Value `json:"arguments"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(line, &ev) != nil || ev.Data.ToolName == "" {
+		return
+	}
+	if id := ev.Data.ToolCallId; id != "" {
+		if c.seen[id] {
+			return
+		}
+		c.seen[id] = true
+	}
+	c.pending = append(c.pending, transcriptCall{Name: ev.Data.ToolName, Arguments: normalizeArgs(ev.Data.Arguments)})
+}
+
+// appendOld records the toolCalls arrays of one metadata line, each
+// array being its own round.
+func (c *roundCollector) appendOld(line []byte) {
+	key := []byte(`"toolCalls":[`)
+	start := 0
+	for {
+		i := bytes.Index(line[start:], key)
+		if i < 0 {
+			return
+		}
+		i += start
+		open := i + len(key) - 1 // the '[' of "toolCalls":[
+		end := bytes.IndexByte(line[open+1:], ']')
+		if end < 0 {
+			return
+		}
+		arr := open + 1 + end
+		var calls2 []struct {
+			Name      string `json:"name"`
+			Arguments string `json:"arguments"`
+		}
+		if err := json.Unmarshal(line[open:arr+1], &calls2); err == nil && len(calls2) > 0 {
+			turn := "old-" + strconv.Itoa(len(c.order))
+			for _, cc := range calls2 {
+				c.add(turn, transcriptCall{Name: cc.Name, Arguments: cc.Arguments})
+			}
+		}
+		start = arr + 1
+	}
+}
+
+// add appends one call to its round, creating the round on first use.
+func (c *roundCollector) add(turn string, call transcriptCall) {
+	if c.byTurn == nil {
+		c.byTurn = make(map[string][]transcriptCall)
+	}
+	if _, ok := c.byTurn[turn]; !ok {
+		c.order = append(c.order, turn)
+	}
+	c.byTurn[turn] = append(c.byTurn[turn], call)
+}
+
+// rounds returns up to n rounds, newest first (order of first appearance).
+func (c *roundCollector) rounds(n int) [][]transcriptCall {
+	out := make([][]transcriptCall, 0, n)
+	for _, turn := range c.order {
+		if len(out) >= n {
+			break
+		}
+		if calls := c.byTurn[turn]; len(calls) > 0 {
+			out = append(out, calls)
+		}
+	}
+	return out
+}
+
+// normalizeArgs renders a transcript arguments value the same way the
+// hook renders the incoming tool_input, so the two are comparable: for
+// run_in_terminal the command string, otherwise the raw JSON.
+func normalizeArgs(args jsontext.Value) string {
+	var obj struct {
+		Command string `json:"command"`
+	}
+	if json.Unmarshal(args, &obj) == nil && obj.Command != "" {
+		return obj.Command
+	}
+	return string(args)
+}
+
+// loopGuardTrips reports whether the current tool call repeats the last n
+// history rounds: every one of those rounds must contain the current call
+// (same tool, same arguments) at least once. A round may carry other
+// calls too — only presence of the current call matters.
+func loopGuardTrips(rounds [][]transcriptCall, toolName string, toolInput jsontext.Value, n int) bool {
+	if len(rounds) < n {
+		return false
+	}
+	cur := currentCallArgs(toolInput)
+	for _, round := range rounds {
+		found := false
+		for _, d := range round {
+			if d.Name == toolName && d.Arguments == cur {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+// currentCallArgs reduces the current tool call to the argument string
+// the transcript stores: for tools whose input carries a "command"
+// (run_in_terminal) that is the command line; otherwise the raw tool
+// input JSON.
+func currentCallArgs(toolInput jsontext.Value) string {
+	var in struct {
+		Command string `json:"command"`
+	}
+	if len(toolInput) > 0 && json.Unmarshal(toolInput, &in) == nil && in.Command != "" {
+		return in.Command
+	}
+	return string(toolInput)
 }
 
 // pushNtfyMessage performs the (truncating, retrying) ntfy push for a

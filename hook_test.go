@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -1094,6 +1095,193 @@ func TestCallSystemOne(t *testing.T) {
 	}
 	if gotAuth != "" {
 		t.Errorf("no-key: auth = %q, want empty", gotAuth)
+	}
+}
+
+// TestRecentToolRounds checks the backwards transcript scan: it returns
+// the newest n tool call rounds, newest first, across lines and chunks.
+// A round may carry several calls; they stay grouped in one round.
+func TestRecentToolRounds(t *testing.T) {
+	stubHookLog(t)
+	mk := func(name, args string) string {
+		esc := strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(args)
+		return `{"kind":2,"v":{"metadata":{"toolCallRounds":[{"toolCalls":[{"name":"` + name +
+			`","arguments":"` + esc + `"}]}]}}}`
+	}
+	// One round carrying two calls.
+	mk2 := func() string {
+		esc := strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(`{"x":9}`)
+		return `{"kind":2,"v":{"metadata":{"toolCallRounds":[{"toolCalls":[` +
+			`{"name":"z","arguments":"` + esc + `"},{"name":"y","arguments":"` + esc + `"}]}]}}}`
+	}
+	body := strings.Join([]string{
+		mk("a", `{"x":1}`),
+		`{"type":"assistant.message","data":{"content":"noise"}}`,
+		mk("b", `{"x":2}`),
+		mk2(),
+	}, "\n")
+	p := writeTranscript(t, body)
+
+	got, err := recentToolRounds(p, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0][0].Name != "z" || len(got[0]) != 2 || got[1][0].Name != "b" {
+		t.Fatalf("got %+v, want [[z y] [b]]", got)
+	}
+	if got, _ := recentToolRounds(p, 10); len(got) != 3 || got[0][0].Name != "z" {
+		t.Fatalf("got %+v, want all 3 rounds newest first", got)
+	}
+	if got, _ := recentToolRounds("", 2); got != nil {
+		t.Fatalf("empty path: got %+v", got)
+	}
+	if _, err := recentToolRounds(filepath.Join(t.TempDir(), "nope.jsonl"), 2); err == nil {
+		t.Fatal("missing file: want error")
+	}
+}
+
+// TestRunHookLoopGuard checks the --loop-guard deny flow end to end.
+func TestRunHookLoopGuard(t *testing.T) {
+	stubHookLog(t)
+	out := stubHookStdout(t)
+	bridge := okBridge(t)
+
+	mk := func(name, args string) string {
+		esc := strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(args)
+		return `{"kind":2,"v":{"metadata":{"toolCallRounds":[{"toolCalls":[{"name":"` + name +
+			`","arguments":"` + esc + `"}]}]}}}`
+	}
+	args := `{"command":"ls"}`
+	cmd := "ls" // run_in_terminal: the transcript stores the command line
+	// Transcript whose last two tool calls equal the current one.
+	p := writeTranscript(t, strings.Join([]string{
+		mk("run_in_terminal", "other"),
+		mk("run_in_terminal", cmd),
+		mk("run_in_terminal", cmd),
+	}, "\n"))
+
+	payload := `{"hook_event_name":"PreToolUse","tool_name":"run_in_terminal","tool_input":` +
+		args + `,"transcript_path":` + strconv.Quote(p) + `}`
+	if err := runHook(t.Context(), hookParams{
+		Bridge: bridge.URL, LoopGuard: 2,
+		Stdin: strings.NewReader(payload),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		HookSpecificOutput struct {
+			Decision string `json:"permissionDecision"`
+			Reason   string `json:"permissionDecisionReason"`
+		} `json:"hookSpecificOutput"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &got); err != nil {
+		t.Fatalf("stdout %q not JSON: %v", out.String(), err)
+	}
+	if got.HookSpecificOutput.Decision != "deny" || !strings.Contains(got.HookSpecificOutput.Reason, "Loop guard") {
+		t.Fatalf("stdout = %q, want a loop-guard deny", out.String())
+	}
+
+	// One identical history call but n=2: no deny, empty stdout.
+	out2 := stubHookStdout(t)
+	p2 := writeTranscript(t, mk("run_in_terminal", cmd))
+	payload2 := `{"hook_event_name":"PreToolUse","tool_name":"run_in_terminal","tool_input":` +
+		args + `,"transcript_path":` + strconv.Quote(p2) + `}`
+	if err := runHook(t.Context(), hookParams{
+		Bridge: bridge.URL, LoopGuard: 2,
+		Stdin: strings.NewReader(payload2),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if out2.Len() != 0 {
+		t.Fatalf("stdout = %q, want empty when history is too short", out2.String())
+	}
+
+	// One round carrying two identical calls is still only ONE round:
+	// with n=2 it must not deny.
+	out3 := stubHookStdout(t)
+	multi := `{"kind":2,"v":{"metadata":{"toolCallRounds":[{"toolCalls":[` +
+		`{"name":"run_in_terminal","arguments":"ls"},` +
+		`{"name":"run_in_terminal","arguments":"ls"}}]}]}}}`
+	p3 := writeTranscript(t, multi)
+	payload3 := `{"hook_event_name":"PreToolUse","tool_name":"run_in_terminal","tool_input":` +
+		args + `,"transcript_path":` + strconv.Quote(p3) + `}`
+	if err := runHook(t.Context(), hookParams{
+		Bridge: bridge.URL, LoopGuard: 2,
+		Stdin: strings.NewReader(payload3),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if out3.Len() != 0 {
+		t.Fatalf("stdout = %q, want empty when the repeat spans only one round", out3.String())
+	}
+
+	// Two rounds, each carrying the current call plus a different one:
+	// the current call is present in every one of the last 2 rounds, so
+	// it must deny (presence semantics, not "all calls equal").
+	out4 := stubHookStdout(t)
+	multiRound := strings.Join([]string{
+		`{"kind":2,"v":{"metadata":{"toolCallRounds":[{"toolCalls":[` +
+			`{"name":"run_in_terminal","arguments":"ls"},` +
+			`{"name":"view","arguments":"{\"path\":\"/x\"}"}]}]}}}`,
+		`{"kind":2,"v":{"metadata":{"toolCallRounds":[{"toolCalls":[` +
+			`{"name":"run_in_terminal","arguments":"ls"},` +
+			`{"name":"view","arguments":"{\"path\":\"/x\"}"}]}]}}}`,
+	}, "\n")
+	p4 := writeTranscript(t, multiRound)
+	payload4 := `{"hook_event_name":"PreToolUse","tool_name":"run_in_terminal","tool_input":` +
+		args + `,"transcript_path":` + strconv.Quote(p4) + `}`
+	if err := runHook(t.Context(), hookParams{
+		Bridge: bridge.URL, LoopGuard: 2,
+		Stdin: strings.NewReader(payload4),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var got4 struct {
+		HookSpecificOutput struct {
+			Decision string `json:"permissionDecision"`
+		} `json:"hookSpecificOutput"`
+	}
+	if err := json.Unmarshal(out4.Bytes(), &got4); err != nil {
+		t.Fatalf("stdout %q not JSON: %v", out4.String(), err)
+	}
+	if got4.HookSpecificOutput.Decision != "deny" {
+		t.Fatalf("stdout = %q, want deny when the call is present in every round", out4.String())
+	}
+
+	// Event-log transcript (copilot 0.78+ hook transcript_path): each
+	// tool call is a tool.execution_start event grouped into the round
+	// started by the preceding assistant.turn_start. Two rounds, each
+	// with the current call → deny.
+	out6 := stubHookStdout(t)
+	ev := func(id, tool, cmd string) string {
+		return `{"type":"tool.execution_start","data":{"toolCallId":"` + id +
+			`","toolName":"` + tool + `","arguments":{"command":"` + cmd + `"}},"id":"` + id + `","timestamp":"t","parentId":"p"}`
+	}
+	turnStart := func(turn string) string {
+		return `{"type":"assistant.turn_start","data":{"turnId":"` + turn + `"},"id":"` + turn + `","timestamp":"t","parentId":"p"}`
+	}
+	p6 := writeTranscript(t, strings.Join([]string{
+		turnStart("t0"), ev("e0", "run_in_terminal", "ls"), `{"type":"assistant.turn_end","data":{"turnId":"t0"},"id":"x","timestamp":"t","parentId":"p"}`,
+		turnStart("t1"), ev("e1", "run_in_terminal", "ls"),
+	}, "\n"))
+	payload6 := `{"hook_event_name":"PreToolUse","tool_name":"run_in_terminal","tool_input":` +
+		args + `,"transcript_path":` + strconv.Quote(p6) + `}`
+	if err := runHook(t.Context(), hookParams{
+		Bridge: bridge.URL, LoopGuard: 2,
+		Stdin: strings.NewReader(payload6),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var got6 struct {
+		HookSpecificOutput struct {
+			Decision string `json:"permissionDecision"`
+		} `json:"hookSpecificOutput"`
+	}
+	if err := json.Unmarshal(out6.Bytes(), &got6); err != nil {
+		t.Fatalf("stdout %q not JSON: %v", out6.String(), err)
+	}
+	if got6.HookSpecificOutput.Decision != "deny" {
+		t.Fatalf("stdout = %q, want deny for the event-log transcript format", out6.String())
 	}
 }
 
