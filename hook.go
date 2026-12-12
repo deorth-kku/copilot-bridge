@@ -780,21 +780,25 @@ func (s *reverseScanner) Scan() ([]byte, bool) {
 
 // roundCollector gathers tool calls per assistant round across the lines
 // scanned so far. The copilot 0.78+ transcript is an event log: each
-// "tool.execution_start" event carries the tool call, and the round it
-// belongs to is the assistant.turn_start that most recently precedes it
-// (keyed by its turnId). An older shape is also handled:
-// metadata.toolCallRounds entries with "toolCalls":[...] arrays.
+// "tool.execution_start" event carries the tool call. In the real
+// transcript the calls of a turn arrive after its assistant.turn_start
+// and before the next one (turn_start, calls..., turn_end, turn_start,
+// ...), but lines are scanned newest-first, so a call is seen before
+// the turn_start that opened its round. Calls are therefore buffered
+// until the next (i.e. newer) assistant.turn_start is reached, and
+// flushed as one round keyed by that turn's id. An older shape is also
+// handled: metadata.toolCallRounds entries with "toolCalls":[...] arrays.
 type roundCollector struct {
 	seen    map[string]bool             // toolCallIds already recorded
 	byTurn  map[string][]transcriptCall // turnId -> calls, insertion ordered
 	order   []string                    // turnIds, first-seen order (newest first)
-	pending []transcriptCall            // calls since the last turn_start (newest first)
+	pending []transcriptCall            // calls seen before the turn_start that owns them (newest first)
 }
 
 // append folds one transcript line into the collector. Lines arrive
 // newest-first, so an event-log tool call is buffered in pending until
-// the assistant.turn_start that opens its round is reached; that event
-// then flushes pending as one round.
+// the next assistant.turn_start is reached; that event then flushes
+// pending as one round keyed by its turnId.
 func (c *roundCollector) append(line []byte) {
 	if bytes.Contains(line, []byte(`"type":"tool.execution_start"`)) {
 		c.appendEvent(line)
@@ -807,8 +811,9 @@ func (c *roundCollector) append(line []byte) {
 	c.appendOld(line)
 }
 
-// closeTurn flushes the buffered calls as the round opened by the
-// assistant.turn_start event carried in line.
+// closeTurn flushes the buffered calls as one round keyed by the
+// assistant.turn_start event carried in line: the calls between two
+// turn_starts belong to the turn started by the later one.
 func (c *roundCollector) closeTurn(line []byte) {
 	var ev struct {
 		Data struct {
@@ -842,7 +847,7 @@ func (c *roundCollector) appendEvent(line []byte) {
 		}
 		c.seen[id] = true
 	}
-	c.pending = append(c.pending, transcriptCall{Name: ev.Data.ToolName, Arguments: normalizeArgs(ev.Data.Arguments)})
+	c.pending = append(c.pending, transcriptCall{Name: ev.Data.ToolName, Arguments: canonicalArgs(ev.Data.ToolName, ev.Data.Arguments)})
 }
 
 // appendOld records the toolCalls arrays of one metadata line, each
@@ -901,15 +906,69 @@ func (c *roundCollector) rounds(n int) [][]transcriptCall {
 	return out
 }
 
-// normalizeArgs renders a transcript arguments value the same way the
-// hook renders the incoming tool_input, so the two are comparable: for
-// run_in_terminal the command string, otherwise the raw JSON.
-func normalizeArgs(args jsontext.Value) string {
-	var obj struct {
+// canonicalArgs reduces a tool call's arguments to a stable string used
+// by the loop guard, so the hook's incoming tool_input and the
+// transcript's stored arguments compare equal for the same call.
+//
+//   - Tools whose input carries a "command" (run_in_terminal) reduce to
+//     the command line.
+//   - grep_search reduces to its meaningful fields with the include
+//     pattern normalized: the hook payload fills in defaults (e.g.
+//     defaultMaxResults) and spells a bare include pattern as "**/<pat>",
+//     while the transcript stores the original, so the raw JSON differs.
+//   - file_search reduces to its query with the same "**/" normalization;
+//     the hook payload also fills in a maxResults default the transcript
+//     lacks.
+//   - Everything else reduces to the raw JSON, except that a "query"
+//     field gets its "**/" prefix stripped and the object re-serialized
+//     so a resolved query compares equal to the original the transcript
+//     stores (both sides run the same code, so the re-serialization is
+//     consistent).
+func canonicalArgs(toolName string, args jsontext.Value) string {
+	switch toolName {
+	case "grep_search":
+		var in struct {
+			Query          string `json:"query"`
+			IsRegexp       bool   `json:"isRegexp"`
+			IncludePattern string `json:"includePattern"`
+		}
+		if json.Unmarshal(args, &in) == nil {
+			pat := strings.TrimPrefix(in.IncludePattern, "**/")
+			return "grep_search\x1f" + in.Query + "\x1f" +
+				strconv.FormatBool(in.IsRegexp) + "\x1f" + pat
+		}
+	case "file_search":
+		var in struct {
+			Query string `json:"query"`
+		}
+		if json.Unmarshal(args, &in) == nil {
+			return "file_search\x1f" + strings.TrimPrefix(in.Query, "**/")
+		}
+	case "memory":
+		var in struct {
+			Command string `json:"command"`
+			Path    string `json:"path"`
+		}
+		if json.Unmarshal(args, &in) == nil {
+			return "memory\x1f" + in.Command + "\x1f" + in.Path
+		}
+	}
+	var in struct {
 		Command string `json:"command"`
 	}
-	if json.Unmarshal(args, &obj) == nil && obj.Command != "" {
-		return obj.Command
+	if len(args) > 0 && json.Unmarshal(args, &in) == nil && in.Command != "" {
+		return in.Command
+	}
+	if len(args) > 0 {
+		var m map[string]any
+		if json.Unmarshal(args, &m) == nil {
+			if q, ok := m["query"].(string); ok {
+				m["query"] = strings.TrimPrefix(q, "**/")
+				if out, err := json.Marshal(m); err == nil {
+					return string(out)
+				}
+			}
+		}
 	}
 	return string(args)
 }
@@ -922,7 +981,7 @@ func loopGuardTrips(rounds [][]transcriptCall, toolName string, toolInput jsonte
 	if len(rounds) < n {
 		return false
 	}
-	cur := currentCallArgs(toolInput)
+	cur := canonicalArgs(toolName, toolInput)
 	for _, round := range rounds {
 		found := false
 		for _, d := range round {
@@ -936,20 +995,6 @@ func loopGuardTrips(rounds [][]transcriptCall, toolName string, toolInput jsonte
 		}
 	}
 	return true
-}
-
-// currentCallArgs reduces the current tool call to the argument string
-// the transcript stores: for tools whose input carries a "command"
-// (run_in_terminal) that is the command line; otherwise the raw tool
-// input JSON.
-func currentCallArgs(toolInput jsontext.Value) string {
-	var in struct {
-		Command string `json:"command"`
-	}
-	if len(toolInput) > 0 && json.Unmarshal(toolInput, &in) == nil && in.Command != "" {
-		return in.Command
-	}
-	return string(toolInput)
 }
 
 // pushNtfyMessage performs the (truncating, retrying) ntfy push for a

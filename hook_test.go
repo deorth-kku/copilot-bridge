@@ -1249,9 +1249,11 @@ func TestRunHookLoopGuard(t *testing.T) {
 	}
 
 	// Event-log transcript (copilot 0.78+ hook transcript_path): each
-	// tool call is a tool.execution_start event grouped into the round
-	// started by the preceding assistant.turn_start. Two rounds, each
-	// with the current call → deny.
+	// tool call is a tool.execution_start event; the calls of a turn
+	// arrive after its assistant.turn_start and before the next one, so
+	// in the newest-first scan the call is flushed into the round keyed
+	// by the later turn_start. Two rounds, each with the current call →
+	// deny.
 	out6 := stubHookStdout(t)
 	ev := func(id, tool, cmd string) string {
 		return `{"type":"tool.execution_start","data":{"toolCallId":"` + id +
@@ -1260,9 +1262,12 @@ func TestRunHookLoopGuard(t *testing.T) {
 	turnStart := func(turn string) string {
 		return `{"type":"assistant.turn_start","data":{"turnId":"` + turn + `"},"id":"` + turn + `","timestamp":"t","parentId":"p"}`
 	}
+	turnEnd := func(turn string) string {
+		return `{"type":"assistant.turn_end","data":{"turnId":"` + turn + `"},"id":"` + turn + `","timestamp":"t","parentId":"p"}`
+	}
 	p6 := writeTranscript(t, strings.Join([]string{
-		turnStart("t0"), ev("e0", "run_in_terminal", "ls"), `{"type":"assistant.turn_end","data":{"turnId":"t0"},"id":"x","timestamp":"t","parentId":"p"}`,
-		turnStart("t1"), ev("e1", "run_in_terminal", "ls"),
+		turnStart("t1"), ev("e1", "run_in_terminal", "ls"), turnEnd("t1"),
+		turnStart("t0"), ev("e0", "run_in_terminal", "ls"), turnEnd("t0"),
 	}, "\n"))
 	payload6 := `{"hook_event_name":"PreToolUse","tool_name":"run_in_terminal","tool_input":` +
 		args + `,"transcript_path":` + strconv.Quote(p6) + `}`
@@ -1282,6 +1287,200 @@ func TestRunHookLoopGuard(t *testing.T) {
 	}
 	if got6.HookSpecificOutput.Decision != "deny" {
 		t.Fatalf("stdout = %q, want deny for the event-log transcript format", out6.String())
+	}
+}
+
+// TestRunHookLoopGuardNonTerminalTool checks the loop guard for a tool
+// whose arguments are a plain JSON object (no "command" field), e.g.
+// grep_search. The hook payload and the transcript disagree on the
+// raw bytes — the hook fills in defaults (defaultMaxResults) and spells
+// a bare include pattern as "**/<pat>", while the transcript stores the
+// original — yet the call is still the same call, so it must deny.
+func TestRunHookLoopGuardNonTerminalTool(t *testing.T) {
+	stubHookLog(t)
+	out := stubHookStdout(t)
+	bridge := okBridge(t)
+
+	// Transcript stores the original arguments.
+	ev := func(id string) string {
+		return `{"type":"tool.execution_start","data":{"toolCallId":"` + id +
+			`","toolName":"grep_search","arguments":{"query":"foo","isRegexp":false,"includePattern":"a.go"}},"id":"` + id + `","timestamp":"t","parentId":"p"}`
+	}
+	turnStart := func(turn string) string {
+		return `{"type":"assistant.turn_start","data":{"turnId":"` + turn + `"},"id":"` + turn + `","timestamp":"t","parentId":"p"}`
+	}
+	turnEnd := func(turn string) string {
+		return `{"type":"assistant.turn_end","data":{"turnId":"` + turn + `"},"id":"` + turn + `","timestamp":"t","parentId":"p"}`
+	}
+	p := writeTranscript(t, strings.Join([]string{
+		turnStart("t1"), ev("e1"), turnEnd("t1"),
+		turnStart("t0"), ev("e0"), turnEnd("t0"),
+	}, "\n"))
+
+	// The hook payload carries the resolved form: extra default field and
+	// a "**/"-prefixed include pattern.
+	payload := `{"hook_event_name":"PreToolUse","tool_name":"grep_search","tool_input":{"defaultMaxResults":100,"query":"foo","isRegexp":false,"includePattern":"**/a.go"},"transcript_path":` + strconv.Quote(p) + `}`
+	if err := runHook(t.Context(), hookParams{
+		Bridge: bridge.URL, LoopGuard: 2,
+		Stdin: strings.NewReader(payload),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		HookSpecificOutput struct {
+			Decision string `json:"permissionDecision"`
+		} `json:"hookSpecificOutput"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &got); err != nil {
+		t.Fatalf("stdout %q not JSON: %v", out.String(), err)
+	}
+	if got.HookSpecificOutput.Decision != "deny" {
+		t.Fatalf("stdout = %q, want deny for a non-terminal tool with identical arguments", out.String())
+	}
+}
+
+// TestRunHookLoopGuardFileSearch checks the loop guard for file_search,
+// whose hook payload prefixes the query with "**/" and fills in a
+// maxResults default the transcript lacks.
+func TestRunHookLoopGuardFileSearch(t *testing.T) {
+	stubHookLog(t)
+	out := stubHookStdout(t)
+	bridge := okBridge(t)
+
+	ev := func(id string) string {
+		return `{"type":"tool.execution_start","data":{"toolCallId":"` + id +
+			`","toolName":"file_search","arguments":{"query":"scripts/build.ps1"}},"id":"` + id + `","timestamp":"t","parentId":"p"}`
+	}
+	turnStart := func(turn string) string {
+		return `{"type":"assistant.turn_start","data":{"turnId":"` + turn + `"},"id":"` + turn + `","timestamp":"t","parentId":"p"}`
+	}
+	turnEnd := func(turn string) string {
+		return `{"type":"assistant.turn_end","data":{"turnId":"` + turn + `"},"id":"` + turn + `","timestamp":"t","parentId":"p"}`
+	}
+	p := writeTranscript(t, strings.Join([]string{
+		turnStart("t1"), ev("e1"), turnEnd("t1"),
+		turnStart("t0"), ev("e0"), turnEnd("t0"),
+	}, "\n"))
+
+	// Hook payload: "**/"-prefixed query plus a maxResults default.
+	payload := `{"hook_event_name":"PreToolUse","tool_name":"file_search","tool_input":{"query":"**/scripts/build.ps1","maxResults":20},"transcript_path":` + strconv.Quote(p) + `}`
+	if err := runHook(t.Context(), hookParams{
+		Bridge: bridge.URL, LoopGuard: 2,
+		Stdin: strings.NewReader(payload),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		HookSpecificOutput struct {
+			Decision string `json:"permissionDecision"`
+		} `json:"hookSpecificOutput"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &got); err != nil {
+		t.Fatalf("stdout %q not JSON: %v", out.String(), err)
+	}
+	if got.HookSpecificOutput.Decision != "deny" {
+		t.Fatalf("stdout = %q, want deny for file_search with resolved arguments", out.String())
+	}
+}
+
+// TestRunHookLoopGuardMemory checks the loop guard for the memory tool:
+// its identity is command + path, so two calls to the same command on
+// the same path deny, while a different path does not.
+func TestRunHookLoopGuardMemory(t *testing.T) {
+	stubHookLog(t)
+	out := stubHookStdout(t)
+	bridge := okBridge(t)
+
+	ev := func(id, path string) string {
+		return `{"type":"tool.execution_start","data":{"toolCallId":"` + id +
+			`","toolName":"memory","arguments":{"command":"view","path":"` + path + `"}},"id":"` + id + `","timestamp":"t","parentId":"p"}`
+	}
+	turnStart := func(turn string) string {
+		return `{"type":"assistant.turn_start","data":{"turnId":"` + turn + `"},"id":"` + turn + `","timestamp":"t","parentId":"p"}`
+	}
+	turnEnd := func(turn string) string {
+		return `{"type":"assistant.turn_end","data":{"turnId":"` + turn + `"},"id":"` + turn + `","timestamp":"t","parentId":"p"}`
+	}
+	p := writeTranscript(t, strings.Join([]string{
+		turnStart("t1"), ev("e1", "/memories/a.md"), turnEnd("t1"),
+		turnStart("t0"), ev("e0", "/memories/a.md"), turnEnd("t0"),
+	}, "\n"))
+
+	// Same command + path as history → deny.
+	payload := `{"hook_event_name":"PreToolUse","tool_name":"memory","tool_input":{"command":"view","path":"/memories/a.md"},"transcript_path":` + strconv.Quote(p) + `}`
+	if err := runHook(t.Context(), hookParams{
+		Bridge: bridge.URL, LoopGuard: 2,
+		Stdin: strings.NewReader(payload),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		HookSpecificOutput struct {
+			Decision string `json:"permissionDecision"`
+		} `json:"hookSpecificOutput"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &got); err != nil {
+		t.Fatalf("stdout %q not JSON: %v", out.String(), err)
+	}
+	if got.HookSpecificOutput.Decision != "deny" {
+		t.Fatalf("stdout = %q, want deny for memory with same command+path", out.String())
+	}
+
+	// Different path, same command → no deny.
+	out2 := stubHookStdout(t)
+	payload2 := `{"hook_event_name":"PreToolUse","tool_name":"memory","tool_input":{"command":"view","path":"/memories/b.md"},"transcript_path":` + strconv.Quote(p) + `}`
+	if err := runHook(t.Context(), hookParams{
+		Bridge: bridge.URL, LoopGuard: 2,
+		Stdin: strings.NewReader(payload2),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if out2.Len() != 0 {
+		t.Fatalf("stdout = %q, want empty for memory with a different path", out2.String())
+	}
+}
+
+// TestRunHookLoopGuardFallbackQuery checks that the fallback path strips
+// a "**/" prefix from a "query" field for tools not handled by the
+// switch, so a resolved query compares equal to the transcript original.
+func TestRunHookLoopGuardFallbackQuery(t *testing.T) {
+	stubHookLog(t)
+	out := stubHookStdout(t)
+	bridge := okBridge(t)
+
+	ev := func(id string) string {
+		return `{"type":"tool.execution_start","data":{"toolCallId":"` + id +
+			`","toolName":"custom_search","arguments":{"query":"foo/bar"}},"id":"` + id + `","timestamp":"t","parentId":"p"}`
+	}
+	turnStart := func(turn string) string {
+		return `{"type":"assistant.turn_start","data":{"turnId":"` + turn + `"},"id":"` + turn + `","timestamp":"t","parentId":"p"}`
+	}
+	turnEnd := func(turn string) string {
+		return `{"type":"assistant.turn_end","data":{"turnId":"` + turn + `"},"id":"` + turn + `","timestamp":"t","parentId":"p"}`
+	}
+	p := writeTranscript(t, strings.Join([]string{
+		turnStart("t1"), ev("e1"), turnEnd("t1"),
+		turnStart("t0"), ev("e0"), turnEnd("t0"),
+	}, "\n"))
+
+	// Hook payload carries the resolved query with a "**/" prefix.
+	payload := `{"hook_event_name":"PreToolUse","tool_name":"custom_search","tool_input":{"query":"**/foo/bar"},"transcript_path":` + strconv.Quote(p) + `}`
+	if err := runHook(t.Context(), hookParams{
+		Bridge: bridge.URL, LoopGuard: 2,
+		Stdin: strings.NewReader(payload),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		HookSpecificOutput struct {
+			Decision string `json:"permissionDecision"`
+		} `json:"hookSpecificOutput"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &got); err != nil {
+		t.Fatalf("stdout %q not JSON: %v", out.String(), err)
+	}
+	if got.HookSpecificOutput.Decision != "deny" {
+		t.Fatalf("stdout = %q, want deny for a fallback tool whose query differs only by the '**/' prefix", out.String())
 	}
 }
 
