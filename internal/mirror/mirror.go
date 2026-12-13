@@ -343,6 +343,7 @@ func (m *Mirror) Run(ctx context.Context) error {
 	mux.HandleFunc("/workspaces.js", m.handleWorkspacesJS)
 	mux.HandleFunc("/api/workspaces", m.handleWorkspaceList)
 	mux.HandleFunc("/api/workspaces/open", m.handleWorkspaceOpen)
+	mux.HandleFunc("/api/workspaces/close", m.handleWorkspaceClose)
 	mux.HandleFunc("/api/hook", m.handleHook)
 	mux.HandleFunc("/api/shutdown", m.handleShutdownArm)
 	srv := &http.Server{Addr: m.addr, Handler: mux}

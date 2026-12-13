@@ -37,8 +37,14 @@
   #list::-webkit-scrollbar-track { background: transparent; }
   #list::-webkit-scrollbar-thumb { background: rgba(100,100,100,0.4); }
   #list::-webkit-scrollbar-thumb:hover { background: rgba(100,100,100,0.6); }
-  /* Rows follow the session-list idiom: name line + muted path line. */
-  .row { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; padding: 8px 12px; cursor: pointer; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+  /* Rows follow the session-list idiom: name line + muted path line.
+     position:relative anchors the absolutely-centered close button (the
+     flex align-items centering is PER LINE — the 32px circle would grow
+     the title line and sit off-center for the two-line row). */
+  .row { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; padding: 8px 12px; cursor: pointer; touch-action: manipulation; -webkit-tap-highlight-color: transparent; position: relative; }
+  /* Open rows reserve the button's column (12px pad + 32px circle + 8px
+     gap); closed rows keep the full width. */
+  .row.open { padding-right: 52px; }
   .row:hover { background: #2a2d2e; }
   .row:active { background: #37373d; }
   /* Green dot marks an open workspace; closed rows carry no dot (and no
@@ -51,16 +57,31 @@
   .badge.sess { color: #b8e0b8; background: rgba(84, 176, 84, 0.18); }
   .status { order: 3; color: #9d9d9d; white-space: nowrap; font-size: 12px; margin-left: auto; }
   .row.err .status { color: #f85149; }
+  /* Workspace close button (open rows only): a red CIRCLE with the ✕ in
+     white — the destructive-action idiom, always visible (mobile-first
+     discoverability). Armed state (close confirmation for a workspace with
+     running sessions) adds the power-off glow. */
+  .row .close { position: absolute; right: 10px; top: 50%; transform: translateY(-50%); width: 32px; height: 32px; padding: 0; background: #f85149; border: none; border-radius: 50%; color: #fff; cursor: pointer; display: flex; align-items: center; justify-content: center; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+  .row .close:hover { background: #da3633; }
+  .row .close.arm { filter: drop-shadow(0 0 3px rgba(248, 81, 73, 0.8)) drop-shadow(0 0 8px rgba(248, 81, 73, 0.5)); }
   .path { order: 4; color: #9d9d9d; flex: 1 1 100%; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .msg { padding: 12px; color: #9d9d9d; font-size: 13px; }
   .msg.err { color: #f85149; }
+  /* Toast: fixed bottom-center overlay for transient hints (the close
+     confirmation) — row status text would wrap on narrow phones. Warn
+     variant tints the text/border error-red. */
+  #toast { position: fixed; left: 50%; transform: translateX(-50%); bottom: 24px; max-width: calc(100% - 32px); box-sizing: border-box; background: rgba(37, 37, 38, 0.82); border: 1px solid rgba(255, 255, 255, 0.14); color: #cccccc; padding: 8px 14px; border-radius: 6px; font-size: 13px; opacity: 0; pointer-events: none; transition: opacity 0.15s; z-index: 20; backdrop-filter: blur(6px); }
+  #toast.show { opacity: 1; }
+  #toast.warn { color: #f85149; border-color: rgba(248, 81, 73, 0.5); }
   @media (min-width: 800px) {
     #bar { flex-wrap: nowrap; height: 26px; padding: 0 8px; }
     #q { height: 20px; font-size: 12px; order: 1; flex: 1 1 auto; padding: 0 8px; }
     #nav { width: 22px; height: 22px; }
     #poweroff { order: 2; width: 22px; height: 22px; }
     #count { order: 3; }
+    .row .close { width: 22px; height: 22px; }
     #list { top: 27px; }
     .row { padding: 5px 10px; }
+    .row.open { padding-right: 40px; }
     .msg { padding: 8px 10px; font-size: 12px; }
   }

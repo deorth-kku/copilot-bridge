@@ -113,6 +113,16 @@ func newMockLiveCDP(t *testing.T) *mockLiveCDP {
 		}
 		_ = json.MarshalWrite(w, targets)
 	})
+	// The Chromium DevTools close endpoint: drops the target, so the next
+	// discovery scan no longer reports it (mirrors the real "Target is
+	// closing" behaviour; the method is not checked, as in the real one).
+	mux.HandleFunc("/json/close/", func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimPrefix(r.URL.Path, "/json/close/")
+		m.mu.Lock()
+		delete(m.uriByID, id)
+		m.mu.Unlock()
+		_, _ = w.Write([]byte("Target is closing"))
+	})
 	mux.HandleFunc("/devtools/page/", m.handlePageWS)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
@@ -480,6 +490,82 @@ func TestResolveWindowURI(t *testing.T) {
 	if _, ok := m.resolveWindowURI("file:///c%3A/Users/user0/ws-none"); ok {
 		t.Fatal("expected no match for an unknown workspace")
 	}
+}
+
+// TestWorkspaceCloseEndToEnd runs the real server against the mock VS Code:
+// POST /api/workspaces/close resolves the live window via the CDP probe and
+// asks it to close (PUT /json/close/<id>); the workspace then reports closed
+// on the list API. A workspace with no live window answers 404.
+func TestWorkspaceCloseEndToEnd(t *testing.T) {
+	uriA := "file:///c%3A/Users/user0/ws-a"
+	uriB := "file:///c%3A/Users/user0/ws-b"
+	storage := writeStorage(t, `{
+	  "profileAssociations": {
+	    "workspaces": {
+	      "`+uriA+`": "__default__profile__",
+	      "`+uriB+`": "__default__profile__"
+	    }
+	  },
+	  "windowsState": { "openedWindows": [] }
+	}`)
+
+	mock := newMockLiveCDP(t)
+	mock.set(true, map[string]string{"t1": uriA})
+	disc := cdp.NewDiscovery(strings.TrimPrefix(mock.url, "http://"), make(chan cdp.Event, 1), discardLog(), 50)
+	disc.Poll = 20 * time.Millisecond
+	addr := freeAddr(t)
+	m := New(disc, discardLog(), addr, nil, "", storage, "", "")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go disc.Run(ctx)
+	go m.Run(ctx)
+
+	waitFor(t, "t1 workspace probe", func() bool {
+		s := disc.SessionForID("t1")
+		return s != nil && cdp.WorkspaceURI(s) == uriA
+	})
+
+	closeWS := func(uri string) *http.Response {
+		t.Helper()
+		resp, err := http.Post("http://"+addr+"/api/workspaces/close",
+			"application/json", strings.NewReader(`{"uri":"`+uri+`"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	// No live window for B: 404, nothing closed.
+	respB := closeWS(uriB)
+	if respB.StatusCode != http.StatusNotFound {
+		t.Fatalf("close of a non-open workspace = %s, want 404", respB.Status)
+	}
+	respB.Body.Close()
+
+	// A is open in t1: the close succeeds and the list API reports it closed.
+	respA := closeWS(uriA)
+	if respA.StatusCode != http.StatusOK {
+		t.Fatalf("close of the open workspace = %s, want 200", respA.Status)
+	}
+	respA.Body.Close()
+	waitFor(t, "A closed in the list API", func() bool {
+		r, err := http.Get("http://" + addr + "/api/workspaces")
+		if err != nil {
+			return false
+		}
+		defer r.Body.Close()
+		var list []workspaces.Workspace
+		if err := json.UnmarshalRead(r.Body, &list); err != nil {
+			return false
+		}
+		for _, w := range list {
+			if workspaces.SameURI(w.URI, uriA) {
+				return !w.Open && w.Window == ""
+			}
+		}
+		return false
+	})
 }
 
 // TestCurrentWorkspacesOverlaysSessionCounts checks the wiring the workspaces

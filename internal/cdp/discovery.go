@@ -1,11 +1,14 @@
 package cdp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json/v2"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -265,4 +268,27 @@ func (d *Discovery) listTargets() ([]Target, error) {
 		})
 	}
 	return out, nil
+}
+
+// CloseTarget asks VS Code to close the window with the given CDP target
+// id, via the Chromium DevTools HTTP endpoint PUT /json/close/<id> (the
+// reply body is "Target is closing"). The window then disappears from
+// /json/list on the next discovery scan. Verified graceful on VS Code:
+// no crash-recovery backup is written. The call does NOT wait for the
+// window to actually vanish.
+func (d *Discovery) CloseTarget(id string) error {
+	req, err := http.NewRequest(http.MethodPut, d.base+"/json/close/"+url.PathEscape(id), nil)
+	if err != nil {
+		return err
+	}
+	resp, err := d.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
+		return fmt.Errorf("close target %s: %s: %s", id, resp.Status, bytes.TrimSpace(body))
+	}
+	return nil
 }

@@ -78,6 +78,31 @@ class El {
     this._listeners = {};
   }
   get className() { return attrOf(this, 'class') || ''; }
+  set className(v) { this.setAttribute('class', String(v)); }
+  // classList backed by the class attribute (add/remove/contains/toggle,
+  // toggle honouring the optional force argument, as in the DOM).
+  get classList() {
+    const el = this;
+    const list = () => (el.getAttribute('class') || '').split(/\s+/).filter(Boolean);
+    const set = a => el.setAttribute('class', a.join(' '));
+    return {
+      contains: c => list().includes(c),
+      add: (...cs) => {
+        const a = list();
+        for (const c of cs) if (!a.includes(c)) a.push(c);
+        set(a);
+      },
+      remove: (...cs) => set(list().filter(c => !cs.includes(c))),
+      toggle: (c, force) => {
+        const a = list();
+        const has = a.includes(c);
+        const want = force === undefined ? !has : !!force;
+        if (want && !has) a.push(c);
+        if (!want && has) set(a.filter(x => x !== c));
+        return want;
+      },
+    };
+  }
   get childElementCount() { return this.children.filter(c => c.nodeType === 1).length; }
   get childNodes() { return this.children; }
   get parentNode() { return this.parentElement; }

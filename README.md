@@ -67,6 +67,21 @@ Default `settings.json` location per platform:
 | macOS | `~/Library/Application Support/Code/User/settings.json` |
 
 
+## Workspaces page
+
+`http://<host>:9527/workspaces` lists the known workspaces (from the
+user `settings.json`'s globalStorage `storage.json`, hot-reloaded) with
+the live open state overlaid from CDP probes (green dot = a live window
+has it open). Clicking a closed row launches it through the `code` CLI;
+clicking an open row jumps to its mirror.
+
+Open rows carry a **close button** (✕). It closes the window through the
+Chromium DevTools endpoint `PUT /json/close/<windowID>` — a graceful
+close (no crash-recovery backup); the green dot disappears via the
+WebSocket push when the window is gone. A workspace with running agent
+sessions requires a second tap to confirm (the close kills the sessions;
+the shutdown planner ends them via its window-closed detection).
+
 ## Power off at task end (hook subcommand)
 
 Optional feature: ask the machine to power off after the next agent task
@@ -229,7 +244,7 @@ covered in two layers (both skip cleanly when node is not on PATH):
 
 - **Syntax** — every injected JS source is checked with `node --check`
   (`TestInjectedJSCompiles`, `TestPageHTMLInlineScriptsCompiles`).
-- **Behavior** — 149 node:test unit tests run the real JS against a minimal
+- **Behavior** — 155 node:test unit tests run the real JS against a minimal
   DOM stub (`internal/jscheck/testdata/domstub.js`):
     - `internal/jscheck/testdata/cdp/*.test.js` (84): the page-global probe
       library (`js/probe_lib.js`), the extraction probes, the two injected
@@ -241,6 +256,10 @@ covered in two layers (both skip cleanly when node is not on PATH):
       window-picker sync, versioned CSS/theme updates, incremental DOM
       patching (node identity preserved), popup placement (anchor-relative
       + viewport clamp), and mouse/keyboard/wheel input capture.
+    - `internal/jscheck/testdata/mirror/workspaces_js.test.js` (6): the
+      workspaces page client — WebSocket list rendering, row actions
+      (jump-to-window / open), and the close button (direct close when
+      idle, two-tap confirmation when sessions run).
 
 The JS under test is committed source, not generated fixtures: the cdp
 probe expressions live in `internal/cdp/js/` (the shared helpers are the
@@ -254,6 +273,7 @@ the live committed sources. They are also runnable directly with node
 ```sh
 node --test internal/jscheck/testdata/cdp/*.test.js
 node --test internal/jscheck/testdata/mirror/mirror_js.test.js
+node --test internal/jscheck/testdata/mirror/workspaces_js.test.js
 ```
 
 When adding a new injected JS source, create the file

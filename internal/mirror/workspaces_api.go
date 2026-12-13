@@ -65,6 +65,42 @@ func (m *Mirror) handleWorkspaceOpen(w http.ResponseWriter, r *http.Request) {
 	_ = json.MarshalWrite(w, map[string]bool{"ok": true})
 }
 
+// handleWorkspaceClose closes the live window that has the workspace
+// open, via the Chromium DevTools endpoint PUT /json/close/<windowID>
+// (Discovery.CloseTarget). The close is graceful (no crash-recovery
+// backup); the window then leaves the pushed workspace list on the next
+// discovery scan. Agent sessions in the closed window never deliver a
+// Stop — the shutdown planner ends them via its window-closed detection.
+func (m *Mirror) handleWorkspaceClose(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.NotFound(w, r)
+		return
+	}
+	var req openReq
+	if err := json.UnmarshalRead(io.LimitReader(r.Body, 1<<20), &req); err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.MarshalWrite(w, map[string]string{"err": "bad request: " + err.Error()})
+		return
+	}
+	id, ok := m.resolveWindowURI(req.URI)
+	if !ok {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_ = json.MarshalWrite(w, map[string]string{"err": "no live window for " + req.URI})
+		return
+	}
+	if err := m.disc.CloseTarget(id); err != nil {
+		m.log.Warn("workspaces: close failed", "uri", req.URI, "err", err)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.MarshalWrite(w, map[string]string{"err": err.Error()})
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.MarshalWrite(w, map[string]bool{"ok": true})
+}
+
 // liveWorkspaces probes every live window for the workspace it has open
 // (the same workbench probe the jump-to-window logic uses: the main
 // process hands every renderer its window configuration, so the answer
