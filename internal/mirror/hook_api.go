@@ -8,8 +8,10 @@ import (
 
 // handleHook receives one VS Code agent hook event, forwarded verbatim by
 // the "hook" subcommand (its stdin payload becomes this request body),
-// and feeds the event name to the shutdown planner. The planner only acts
-// on "Stop" and "SessionStart"; everything else is accepted and ignored.
+// and feeds the event name and session id to the shutdown planner. The
+// planner tracks which sessions are still running (any event
+// other than Stop marks a session as running, Stop marks it as finished);
+// the power-off countdown only starts when the last running session stops.
 // The response also carries the mirror URL of the workspace the event
 // belongs to (resolved from the request's source machine and the payload's
 // cwd), so the caller can jump straight to it.
@@ -25,16 +27,17 @@ func (m *Mirror) handleHook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var ev struct {
-		Name string `json:"hook_event_name"`
-		Cwd  string `json:"cwd"`
+		Name      string `json:"hook_event_name"`
+		SessionID string `json:"session_id"`
+		Cwd       string `json:"cwd"`
 	}
 	if jerr := json.UnmarshalRead(io.LimitReader(r.Body, 1<<20), &ev); jerr != nil {
 		// Not fatal: the hook subcommand always exits 0 anyway, but keep
 		// the log useful.
 		m.log.Warn("hook: bad payload", "err", jerr)
 	}
-	m.log.Info("hook event", "name", ev.Name)
-	m.planner.HookEvent(ev.Name)
+	m.log.Info("hook event", "name", ev.Name, "session", ev.SessionID)
+	m.planner.HookEvent(ev.Name, ev.SessionID)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.MarshalWrite(w, map[string]any{"ok": true, "mirror": m.hookMirrorURL(r, ev.Cwd)})
 }

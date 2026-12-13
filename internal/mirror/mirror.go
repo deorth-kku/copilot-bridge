@@ -104,10 +104,11 @@ type Mirror struct {
 	// publish-loop goroutine touches it.
 	lastWsPush []workspaces.Workspace
 
-	// planner drives the armed power-off: the hook subcommand feeds Stop /
-	// SessionStart events via POST /api/hook, the workspaces page arms /
-	// disarms via POST /api/shutdown. Nil when not configured (the
-	// endpoints answer 503 then).
+	// planner drives the armed power-off: the hook subcommand feeds hook
+	// events via POST /api/hook (sessions are tracked by session_id; the
+	// countdown starts when the last running session stops), the
+	// workspaces page arms / disarms via POST /api/shutdown. Nil when not
+	// configured (the endpoints answer 503 then).
 	planner *shutdown.Planner
 }
 

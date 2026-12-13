@@ -67,7 +67,10 @@ func TestHookEventDrivesPlanner(t *testing.T) {
 	base := waitServer(t, addr)
 
 	planner.Arm()
-	if code := postHook(t, base, `{"hook_event_name":"Stop"}`); code != http.StatusOK {
+	if code := postHook(t, base, `{"hook_event_name":"SessionStart","session_id":"session-a"}`); code != http.StatusOK {
+		t.Fatalf("POST /api/hook status = %d, want 200", code)
+	}
+	if code := postHook(t, base, `{"hook_event_name":"Stop","session_id":"session-a"}`); code != http.StatusOK {
 		t.Fatalf("POST /api/hook status = %d, want 200", code)
 	}
 	waitFor(t, "trigger fired", func() bool { return fired.Load() })
@@ -84,12 +87,12 @@ func TestHookStartInsideGraceCancels(t *testing.T) {
 	base := waitServer(t, addr)
 
 	planner.Arm()
-	if code := postHook(t, base, `{"hook_event_name":"Stop"}`); code != http.StatusOK {
+	if code := postHook(t, base, `{"hook_event_name":"Stop","session_id":"session-a"}`); code != http.StatusOK {
 		t.Fatalf("POST /api/hook status = %d, want 200", code)
 	}
 	// A new task starts inside the grace window: cancels the pending
 	// power-off, keeps the armed flag.
-	if code := postHook(t, base, `{"hook_event_name":"SessionStart"}`); code != http.StatusOK {
+	if code := postHook(t, base, `{"hook_event_name":"SessionStart","session_id":"session-a"}`); code != http.StatusOK {
 		t.Fatalf("POST /api/hook status = %d, want 200", code)
 	}
 	time.Sleep(150 * time.Millisecond)
@@ -99,6 +102,37 @@ func TestHookStartInsideGraceCancels(t *testing.T) {
 	if !planner.Armed() {
 		t.Fatal("start must not disarm the planner")
 	}
+}
+
+func TestHookMultiSessionFiresOnlyWhenAllStopped(t *testing.T) {
+	var fired atomic.Bool
+	planner := shutdown.NewPlanner(50*time.Millisecond, func() { fired.Store(true) })
+	m, addr := newHookMirror(t, planner)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go m.Run(ctx)
+	base := waitServer(t, addr)
+
+	post := func(body string) {
+		if code := postHook(t, base, body); code != http.StatusOK {
+			t.Fatalf("POST /api/hook status = %d, want 200", code)
+		}
+	}
+	planner.Arm()
+	// Two parallel sessions start.
+	post(`{"hook_event_name":"SessionStart","session_id":"session-a"}`)
+	post(`{"hook_event_name":"SessionStart","session_id":"session-b"}`)
+	// One of them finishes: the other is still running, so the
+	// power-off must NOT become pending.
+	post(`{"hook_event_name":"Stop","session_id":"session-a"}`)
+	time.Sleep(150 * time.Millisecond)
+	if fired.Load() {
+		t.Fatal("one session stopping must not trigger the power-off while another runs")
+	}
+	// The last session finishes: the countdown starts and fires.
+	post(`{"hook_event_name":"Stop","session_id":"session-b"}`)
+	waitFor(t, "trigger fired", func() bool { return fired.Load() })
 }
 
 func TestHookEndpointNoPlanner(t *testing.T) {

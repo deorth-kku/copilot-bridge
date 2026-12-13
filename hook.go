@@ -1,10 +1,14 @@
 package main
 
 // The "hook" subcommand: invoked by VS Code agent hooks (SessionStart /
-// Stop / PreToolUse / PostToolUse). VS Code writes the hook's JSON payload
-// to the process's stdin; we forward it verbatim to the bridge's
-// /api/hook endpoint, where the shutdown planner decides what to do with
-// the event.
+// UserPromptSubmit / Stop / PreToolUse / PostToolUse). VS Code writes the
+// hook's JSON payload to the process's stdin; we forward it verbatim to
+// the bridge's /api/hook endpoint, where the shutdown planner decides
+// what to do with the event. UserPromptSubmit matters for the shutdown
+// planner: SessionStart only fires on a session's first turn, so a new
+// prompt in an already-started session arrives ONLY as UserPromptSubmit —
+// without it, a resumed session re-engaging inside the power-off grace
+// window would never re-join the active set (unless it calls a tool).
 //
 // When -ntfy-topic is set, three events additionally push an ntfy.sh
 // notification, all carrying the bridge's mirror URL as the

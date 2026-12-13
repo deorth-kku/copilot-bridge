@@ -56,7 +56,7 @@ Enable the CDP debugging port in VS Code (one-time):
 | `-debounce` | `50ms` | page-side DOM-change debounce for the injected observers |
 | `-log` | `<tempdir>/copilot-bridge/app.log` | log file |
 | `-verbose` | `false` | debug-level logging |
-| `-stop-grace` | `10s` | grace window after a `Stop` hook event before the armed power-off fires (see **Power off at task end**) |
+| `-stop-grace` | `10s` | grace window after the last running session's `Stop` hook event before the armed power-off fires (see **Power off at task end**) |
 
 Default `settings.json` location per platform:
 
@@ -74,24 +74,33 @@ finishes. Arm it from the workspaces page
 (`http://<host>:9527/workspaces`, the **下次任务结束时关机** button). The
 bridge then powers the machine off when:
 
-1. a VS Code agent task ends (`Stop` hook event), and
-2. no new task starts (`SessionStart`) within the grace window
-   (`-stop-grace`, default 10s).
+1. every tracked agent session has finished: sessions are tracked by
+   their `session_id` — any hook event other than `Stop` marks a
+   session as running, `Stop` marks it as finished, and the countdown
+   starts only when the LAST running session stops (parallel sessions all
+   have to end), and
+2. no session re-activates within the grace window (`-stop-grace`,
+   default 10s): any hook event other than `Stop` cancels the pending
+   power-off. A new prompt in an already-started session arrives only as
+   `UserPromptSubmit` (`SessionStart` fires on the session's first turn
+   alone), so registering that event is what lets a resumed session
+   cancel the countdown — even when the reply uses no tools.
 
-A new task start inside the grace window cancels only that stop's pending
-power-off — the armed state is KEPT, so the NEXT stop (without a following
-start) still powers off. Disarm the toggle any time to cancel.
+A cancellation keeps the armed state, so the NEXT stop (with every
+session finished again) still powers off. Disarm the toggle any time to
+cancel.
 
 ### How it works
 - The `hook` subcommand is registered as a VS Code agent hook for the
-  `SessionStart`, `Stop`, `PreToolUse`, and `PostToolUse` events. VS Code
-  writes the hook's JSON payload to the subcommand's stdin; it is
-  forwarded verbatim to the bridge's `POST /api/hook` endpoint (the
-  mirror web server, default `127.0.0.1:9527`).
-- The bridge's shutdown planner tracks the armed state plus the last
-  start/stop times. When the conditions above are met it cancels the main
-  context (graceful shutdown of CDP and the web server), then powers off
-  the machine.
+  `SessionStart`, `UserPromptSubmit`, `Stop`, `PreToolUse`, and
+  `PostToolUse` events. VS Code writes the hook's JSON payload to the
+  subcommand's stdin; it is forwarded verbatim to the bridge's
+  `POST /api/hook` endpoint (the mirror web server, default
+  `127.0.0.1:9527`).
+- The bridge's shutdown planner tracks the armed state plus the set of
+  running sessions (keyed by `session_id`). When the conditions
+  above are met it cancels the main context (graceful shutdown of CDP and
+  the web server), then powers off the machine.
 - When `-ntfy-topic` is set, three events also push an ntfy.sh
   notification, each capped at 1500 characters and carrying the mirror
   URL returned by `/api/hook` as the notification's `Click` target, so
@@ -145,6 +154,9 @@ path to `copilot-bridge.exe`:
 {
   "hooks": {
     "SessionStart": [
+      { "type": "command", "command": "C:\\Users\\user0\\copilot-bridge\\copilot-bridge.exe hook" }
+    ],
+    "UserPromptSubmit": [
       { "type": "command", "command": "C:\\Users\\user0\\copilot-bridge\\copilot-bridge.exe hook" }
     ],
     "Stop": [

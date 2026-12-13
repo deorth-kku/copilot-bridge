@@ -42,7 +42,7 @@ func main() {
 	storagePath := flag.String("storage", defaultStoragePath(), "path to VS Code globalStorage storage.json (workspaces page)")
 	codePath := flag.String("code", "", "path to the code CLI (empty = auto-detect; workspaces page)")
 	sshConfig := flag.String("ssh-config", defaultSSHConfigPath(), "path to the SSH client config (the hook endpoint maps a remote request's source host to a machine; empty disables it)")
-	stopGrace := flag.Duration("stop-grace", 10*time.Second, "grace window after a Stop hook event before the armed power-off fires (a new SessionStart inside it cancels this stop's pending power-off)")
+	stopGrace := flag.Duration("stop-grace", 10*time.Second, "grace window after the last running session's Stop hook event before the armed power-off fires (any hook event re-activating a session inside it cancels this pending power-off)")
 	unloadOthers := flag.Bool("unload-others", false, "before loading a llama.cpp model, send /models/unload to every other llama.cpp model (default off)")
 	flag.Parse()
 
@@ -98,11 +98,13 @@ func run(cdpAddr, settingsPath string, cooldown, debounce time.Duration, logPath
 	}
 
 	// Armed power-off: the user arms it from the workspaces page
-	// (POST /api/shutdown); the "hook" subcommand feeds Stop /
-	// SessionStart events to the mirror server (POST /api/hook), which
-	// drives the planner. The trigger cancels the main context (graceful
-	// shutdown of CDP and the web server); run() then reports poweredOff
-	// and main() calls shutdown.PowerOff() on the way out.
+	// (POST /api/shutdown); the "hook" subcommand feeds hook events to the
+	// mirror server (POST /api/hook), which drives the planner: every
+	// session is tracked by its session_id, and the power-off
+	// countdown starts only when the last running session stops. The
+	// trigger cancels the main context (graceful shutdown of CDP and the
+	// web server); run() then reports poweredOff and main() calls
+	// shutdown.PowerOff() on the way out.
 	poweredOff := atomic.Bool{}
 	planner := shutdown.NewPlanner(stopGrace, func() {
 		log.Warn("shutdown trigger fired: shutting down, will power off")
