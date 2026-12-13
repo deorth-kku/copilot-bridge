@@ -14,6 +14,7 @@ import (
 
 	"copilot-bridge/internal/cdp"
 	"copilot-bridge/internal/shutdown"
+	"copilot-bridge/internal/workspaces"
 )
 
 // newHookMirror builds a Mirror with the given planner (nil allowed) and
@@ -145,6 +146,46 @@ func TestHookEndpointNoPlanner(t *testing.T) {
 
 	if code := postHook(t, base, `{"hook_event_name":"Stop"}`); code != http.StatusServiceUnavailable {
 		t.Fatalf("POST /api/hook status = %d, want 503 without a planner", code)
+	}
+}
+
+// TestHookHandsWorkspaceToPlanner checks the wiring the workspace-based
+// cleanup needs: the endpoint resolves the payload's cwd to a known
+// workspace and hands its URI to the planner, so a later window close can
+// end the session (pruneSessions). A cwd outside every known workspace
+// leaves the session untracked by workspace.
+func TestHookHandsWorkspaceToPlanner(t *testing.T) {
+	storagePath, sshPath := writeHookurlFixtures(t)
+	st, err := workspaces.NewStore(storagePath, discardLog(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	planner := shutdown.NewPlanner(time.Second, nil)
+	disc := cdp.NewDiscovery("127.0.0.1:1", make(chan cdp.Event, 1), discardLog(), 50)
+	addr := freeAddr(t)
+	m := New(disc, discardLog(), addr, nil, "", storagePath, "", sshPath)
+	m.wsStore = st
+	m.SetPlanner(planner)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go m.Run(ctx)
+	base := waitServer(t, addr)
+
+	// The request comes from loopback, so the cwd is matched on the local
+	// machine.
+	if code := postHook(t, base, `{"hook_event_name":"SessionStart","session_id":"session-a","cwd":"C:\\Users\\tester\\demo"}`); code != http.StatusOK {
+		t.Fatalf("POST /api/hook status = %d, want 200", code)
+	}
+	if got := planner.TrackedWorkspaces(); len(got) != 1 || got[0] != "file:///c%3A/Users/tester/demo" {
+		t.Fatalf("tracked workspaces = %v, want the demo workspace", got)
+	}
+
+	if code := postHook(t, base, `{"hook_event_name":"SessionStart","session_id":"session-b","cwd":"/nowhere"}`); code != http.StatusOK {
+		t.Fatalf("POST /api/hook status = %d, want 200", code)
+	}
+	if got := planner.TrackedWorkspaces(); len(got) != 1 {
+		t.Fatalf("an unmatched cwd must not add a workspace, got %v", got)
 	}
 }
 

@@ -83,6 +83,8 @@ func (m *Mirror) publishLoop(ctx context.Context) {
 				m.log.Debug("mirror: workspaces refresh (window set changed)")
 				m.refreshWorkspaces()
 			}
+			// A closed window ends its sessions (they never get a Stop).
+			m.pruneSessions()
 		case <-ticker.C:
 			m.log.Debug("mirror: refresh (fallback)")
 			m.refreshAll()
@@ -93,6 +95,9 @@ func (m *Mirror) publishLoop(ctx context.Context) {
 			if m.wsPageClients() > 0 {
 				m.refreshWorkspaces()
 			}
+			// The second observation pruneSessions needs before it ends a
+			// workspace's sessions (a single probe miss proves nothing).
+			m.pruneSessions()
 		case <-healthTicker.C:
 			for winID := range groups {
 				s := m.disc.SessionForID(winID)

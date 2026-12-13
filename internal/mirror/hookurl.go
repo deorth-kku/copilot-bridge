@@ -12,36 +12,18 @@ import (
 	"copilot-bridge/internal/workspaces"
 )
 
-// hookMirrorURL resolves the mirror URL of the workspace the hook event
-// belongs to, so the /api/hook response can point the user straight at it:
+// hookWorkspace resolves the workspace a hook event belongs to: the machine
+// from the request's source IP (loopback is the local machine; any other IP
+// is forward-DNS'd and matched against the ssh client config's Host aliases
+// / HostName values — the same config VS Code uses for its ssh-remote
+// workspaces), then the workspace whose root path equals the payload's cwd
+// on that machine. matched is false when nothing qualifies (an empty cwd,
+// an unreadable ssh config, or a path outside every known workspace).
 //
-//	<scheme>://<site>?ws=<workspace URI>
-//
-// The site and scheme are the ones the REQUEST used (X-Forwarded-Host /
-// X-Forwarded-Proto when present, else r.Host / the TLS state), so the
-// answer stays correct behind a reverse proxy. The machine is identified
-// from the request's source IP: loopback is the local machine; any other
-// IP is forward-DNS'd and matched against the ssh client config's Host
-// aliases / HostName values (the same config VS Code uses for its
-// ssh-remote workspaces). The workspace is the one whose root path equals
-// the payload's cwd on that machine. When nothing matches, the default
-// mirror page (no ws=) is returned instead. The workspace is NOT resolved
-// to a live window here: the notification may never be clicked, and the
-// CDP probe is deferred to the mirror page's WS connect (handleWS), where
-// it is actually needed.
-func (m *Mirror) hookMirrorURL(r *http.Request, cwd string) string {
-	scheme := "http"
-	if p := firstHeaderValue(r.Header.Get("X-Forwarded-Proto")); p != "" {
-		scheme = p
-	} else if r.TLS != nil {
-		scheme = "https"
-	}
-	host := r.Header.Get("X-Forwarded-Host")
-	if host == "" {
-		host = r.Host
-	}
-	base := scheme + "://" + host
-
+// The workspace is NOT resolved to a live window here: the shutdown
+// planner only needs the URI to end a session when its window closes, and
+// the window probe is deferred to whoever actually needs it.
+func (m *Mirror) hookWorkspace(r *http.Request, cwd string) (workspaces.Workspace, bool) {
 	peer := firstHeaderValue(r.Header.Get("X-Forwarded-For"))
 	if peer == "" {
 		peer = r.RemoteAddr
@@ -58,13 +40,54 @@ func (m *Mirror) hookMirrorURL(r *http.Request, cwd string) string {
 			remoteHost = h
 		}
 	}
-
-	if ws, ok := matchWorkspace(m.knownWorkspaces(), remoteHost, cwd); ok {
-		m.log.Info("hook: mirror url", "peer", peer, "host", remoteHost, "uri", ws.URI)
-		return base + "/?ws=" + url.QueryEscape(ws.URI)
+	ws, ok := matchWorkspace(m.knownWorkspaces(), remoteHost, cwd)
+	if !ok {
+		m.log.Info("hook: mirror url (no workspace match)", "peer", peer, "host", remoteHost, "cwd", cwd)
+		return workspaces.Workspace{}, false
 	}
-	m.log.Info("hook: mirror url (no workspace match)", "peer", peer, "host", remoteHost, "cwd", cwd)
-	return base + "/"
+	m.log.Info("hook: mirror url", "peer", peer, "host", remoteHost, "uri", ws.URI)
+	return ws, true
+}
+
+// hookMirrorURL resolves the workspace a hook event belongs to and formats
+// the mirror URL the /api/hook response carries, so the caller can point
+// the user straight at it:
+//
+//	<scheme>://<site>?ws=<workspace URI>
+//
+// When no workspace matches, the default mirror page (no ws=) is returned.
+// handleHook resolves ONCE and formats with mirrorURLFor — the resolution
+// touches DNS and the ssh config, so it must not run twice per event.
+func (m *Mirror) hookMirrorURL(r *http.Request, cwd string) string {
+	ws, ok := m.hookWorkspace(r, cwd)
+	return mirrorURLFor(r, ws, ok)
+}
+
+// mirrorURLFor formats the /api/hook mirror URL from an already resolved
+// workspace (see hookWorkspace).
+func mirrorURLFor(r *http.Request, ws workspaces.Workspace, matched bool) string {
+	base := requestBase(r)
+	if !matched {
+		return base + "/"
+	}
+	return base + "/?ws=" + url.QueryEscape(ws.URI)
+}
+
+// requestBase returns the scheme://host the request arrived on
+// (X-Forwarded-Proto / X-Forwarded-Host when present, else the TLS state
+// and r.Host), so a request behind a reverse proxy keeps its own URL.
+func requestBase(r *http.Request) string {
+	scheme := "http"
+	if p := firstHeaderValue(r.Header.Get("X-Forwarded-Proto")); p != "" {
+		scheme = p
+	} else if r.TLS != nil {
+		scheme = "https"
+	}
+	host := r.Header.Get("X-Forwarded-Host")
+	if host == "" {
+		host = r.Host
+	}
+	return scheme + "://" + host
 }
 
 // lookupHosts forward-resolves an IP to its host names (2s cap). It is a

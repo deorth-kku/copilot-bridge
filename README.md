@@ -75,10 +75,13 @@ finishes. Arm it from the workspaces page
 bridge then powers the machine off when:
 
 1. every tracked agent session has finished: sessions are tracked by
-   their `session_id` — any hook event other than `Stop` marks a
-   session as running, `Stop` marks it as finished, and the countdown
-   starts only when the LAST running session stops (parallel sessions all
-   have to end), and
+   their `session_id` and by the workspace their `cwd` resolved to — any
+   hook event other than `Stop` marks a session as running, `Stop` marks
+   it as finished, and the countdown starts only when the LAST running
+   session ends (parallel sessions all have to end). A session whose VS
+   Code window closes never delivers a `Stop`, so the bridge ends it once
+   no live window reports its workspace any more (two consecutive
+   observations, so a transient CDP probe failure cannot end it), and
 2. no session re-activates within the grace window (`-stop-grace`,
    default 10s): any hook event other than `Stop` cancels the pending
    power-off. A new prompt in an already-started session arrives only as
@@ -86,9 +89,12 @@ bridge then powers the machine off when:
    alone), so registering that event is what lets a resumed session
    cancel the countdown — even when the reply uses no tools.
 
-A cancellation keeps the armed state, so the NEXT stop (with every
-session finished again) still powers off. Disarm the toggle any time to
-cancel.
+A cancellation keeps the armed state, so the NEXT end (with every session
+finished again) still powers off. Disarm the toggle any time to cancel.
+
+A session whose `cwd` matches no known workspace (an unusual path, or a
+remote machine the ssh config does not identify) cannot be ended by a
+closed window — only its own `Stop` ends it.
 
 ### How it works
 - The `hook` subcommand is registered as a VS Code agent hook for the
@@ -98,9 +104,14 @@ cancel.
   `POST /api/hook` endpoint (the mirror web server, default
   `127.0.0.1:9527`).
 - The bridge's shutdown planner tracks the armed state plus the set of
-  running sessions (keyed by `session_id`). When the conditions
-  above are met it cancels the main context (graceful shutdown of CDP and
-  the web server), then powers off the machine.
+  running sessions (keyed by `session_id`, each mapped to the workspace
+  its `cwd` resolved to). When the conditions above are met it cancels the
+  main context (graceful shutdown of CDP and the web server), then powers
+  off the machine.
+- The publish loop ends the sessions of every workspace whose window
+  closed, since a closed window never delivers a `Stop` for them. It only
+  probes the live windows while the toggle is armed and some session is
+  tracked, so an unused feature costs nothing.
 - When `-ntfy-topic` is set, three events also push an ntfy.sh
   notification, each capped at 1500 characters and carrying the mirror
   URL returned by `/api/hook` as the notification's `Click` target, so

@@ -105,11 +105,18 @@ type Mirror struct {
 	lastWsPush []workspaces.Workspace
 
 	// planner drives the armed power-off: the hook subcommand feeds hook
-	// events via POST /api/hook (sessions are tracked by session_id; the
-	// countdown starts when the last running session stops), the
-	// workspaces page arms / disarms via POST /api/shutdown. Nil when not
+	// events via POST /api/hook (sessions are tracked by session_id plus the
+	// workspace their cwd resolves to; the countdown starts when the last
+	// running session stops), the workspaces page arms / disarms via
+	// POST /api/shutdown, and the publish loop ends the sessions of every
+	// workspace whose window closed (pruneSessions). Nil when not
 	// configured (the endpoints answer 503 then).
 	planner *shutdown.Planner
+	// sessMiss counts, per workspace URI, how many consecutive observations
+	// found NO live window for it — the evidence pruneSessions needs before
+	// it ends a workspace's sessions. Only the publish-loop goroutine
+	// touches it.
+	sessMiss map[string]int
 }
 
 // snapState is one extracted pane snapshot.
@@ -284,6 +291,7 @@ func New(disc *cdp.Discovery, log *slog.Logger, addr string, selectors []string,
 		refreshNow:    make(chan struct{}, 1),
 		wsRefresh:     make(chan struct{}, 1),
 		toggleTimes:   make(map[string]time.Time),
+		sessMiss:      make(map[string]int),
 		upgrader: websocket.Upgrader{
 			// Local-only tool; accept any origin (127.0.0.1 / localhost).
 			CheckOrigin: func(*http.Request) bool { return true },

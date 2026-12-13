@@ -8,13 +8,15 @@ import (
 
 // handleHook receives one VS Code agent hook event, forwarded verbatim by
 // the "hook" subcommand (its stdin payload becomes this request body),
-// and feeds the event name and session id to the shutdown planner. The
-// planner tracks which sessions are still running (any event
+// and feeds the event name, session id, and workspace to the shutdown
+// planner. The planner tracks which sessions are still running (any event
 // other than Stop marks a session as running, Stop marks it as finished);
-// the power-off countdown only starts when the last running session stops.
-// The response also carries the mirror URL of the workspace the event
-// belongs to (resolved from the request's source machine and the payload's
-// cwd), so the caller can jump straight to it.
+// the power-off countdown only starts when the last running session stops,
+// and a session also ends when its workspace's window closes (the publish
+// loop drops those sessions — see pruneSessions). The response also
+// carries the mirror URL of the workspace the event belongs to, so the
+// caller can jump straight to it. The workspace is resolved ONCE and used
+// for both: the resolution touches DNS and the ssh config.
 func (m *Mirror) handleHook(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.NotFound(w, r)
@@ -36,10 +38,15 @@ func (m *Mirror) handleHook(w http.ResponseWriter, r *http.Request) {
 		// the log useful.
 		m.log.Warn("hook: bad payload", "err", jerr)
 	}
+	ws, matched := m.hookWorkspace(r, ev.Cwd)
+	workspace := ""
+	if matched {
+		workspace = ws.URI
+	}
 	m.log.Info("hook event", "name", ev.Name, "session", ev.SessionID)
-	m.planner.HookEvent(ev.Name, ev.SessionID)
+	m.planner.HookEvent(ev.Name, ev.SessionID, workspace)
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.MarshalWrite(w, map[string]any{"ok": true, "mirror": m.hookMirrorURL(r, ev.Cwd)})
+	_ = json.MarshalWrite(w, map[string]any{"ok": true, "mirror": mirrorURLFor(r, ws, matched)})
 }
 
 // armReq is the browser -> server request to arm or disarm the power-off.
