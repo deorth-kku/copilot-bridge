@@ -212,8 +212,8 @@ func TestOverlaySessions(t *testing.T) {
 	// entry uses a different drive-letter case on purpose: the match must be
 	// case-insensitive (SameURI semantics).
 	counts := map[string]int{
-		"file:///c%3A/Users/user0/copilot-bridge":           2,
-		"file:///E%3A/":                                     1,
+		"file:///c%3A/Users/user0/copilot-bridge": 2,
+		"file:///E%3A/": 1,
 		"vscode-remote://ssh-remote%2Bdebian/etc/dnsmasq.d": 1,
 		"file:///c%3A/Users/user0/unknown":                  5, // not a known workspace: ignored
 	}
