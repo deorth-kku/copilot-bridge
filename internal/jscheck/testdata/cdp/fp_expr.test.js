@@ -70,8 +70,8 @@ test('fpExpr: visible popup folded into popFP', () => {
   buildPane({ popup: true });
   try {
     const r = fpExpr(['.chat-viewpane-container']);
-    // popFP = id 1 (FULL-list index; the hidden one is 0) : innerText len 4 : childElementCount 1 : round(left) : round(top) ; curFP empty ; inputFP empty ; valFP empty ; modFP empty
-    assert.ok(r.fp.endsWith(':1:4:1:110:80::::'), r.fp);
+    // popFP = id 1 (FULL-list index; the hidden one is 0) : innerText len 4 : childElementCount 1 : round(left) : round(top) : scrollTop (no scroller in the fixture, so 0) ; curFP empty ; inputFP empty ; valFP empty ; modFP empty
+    assert.ok(r.fp.endsWith(':1:4:1:110:80:0::::'), r.fp);
   } finally { uninstallGlobals(); }
 });
 
@@ -82,8 +82,30 @@ test('fpExpr: two visible popups folded into popFP with ids', () => {
   root.appendChild(cv2);
   try {
     const r = fpExpr(['.chat-viewpane-container']);
-    // popFP = "1:4:1:110:80|2:3:0:300:400"
-    assert.ok(r.fp.includes('1:4:1:110:80|2:3:0:300:400'), r.fp);
+    // popFP = "1:4:1:110:80:0|2:3:0:300:400:0" (every part ends with the
+    // scroller's scrollTop; neither popup has one, so 0)
+    assert.ok(r.fp.includes('1:4:1:110:80:0|2:3:0:300:400:0'), r.fp);
+  } finally { uninstallGlobals(); }
+});
+
+test('fpExpr: scrolling a popup changes the fp', () => {
+  // A popup scroll changes the VISIBLE items without altering innerText or
+  // childElementCount, so the scroller's scrollTop has to be part of popFP:
+  // without it the fp never changes, the mirror never re-extracts, and the
+  // popup's scroll position does not sync.
+  const { root } = buildPane({ popup: true });
+  const cvs = root.querySelectorAll('.context-view');
+  const cv = cvs[cvs.length - 1]; // the visible one; the first is hidden
+  const sc = new El('div', { attrs: { class: 'monaco-scrollable-element' }, scrollTop: 0 });
+  cv.appendChild(sc);
+  try {
+    // The scroller is cv's second child, so childElementCount is now 2.
+    const a = fpExpr(['.chat-viewpane-container']).fp;
+    assert.ok(a.includes('1:4:2:110:80:0'), a);
+    sc.scrollTop = 120;
+    const b = fpExpr(['.chat-viewpane-container']).fp;
+    assert.notEqual(a, b, 'scrolling a popup must change the fp');
+    assert.ok(b.includes('1:4:2:110:80:120'), b);
   } finally { uninstallGlobals(); }
 });
 
