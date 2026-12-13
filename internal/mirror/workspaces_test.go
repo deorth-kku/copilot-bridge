@@ -19,6 +19,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"copilot-bridge/internal/cdp"
+	"copilot-bridge/internal/shutdown"
 	"copilot-bridge/internal/workspaces"
 )
 
@@ -479,6 +480,69 @@ func TestResolveWindowURI(t *testing.T) {
 	if _, ok := m.resolveWindowURI("file:///c%3A/Users/user0/ws-none"); ok {
 		t.Fatal("expected no match for an unknown workspace")
 	}
+}
+
+// TestCurrentWorkspacesOverlaysSessionCounts checks the wiring the workspaces
+// page's per-row session count needs: currentWorkspaces stamps the planner's
+// active-session count onto each workspace (matched case-insensitively), and
+// a nil planner leaves every count at 0.
+func TestCurrentWorkspacesOverlaysSessionCounts(t *testing.T) {
+	uriA := "file:///c%3A/Users/user0/ws-a"
+	uriB := "file:///c%3A/Users/user0/ws-b"
+	st, err := workspaces.NewStore(writeStorage(t, `{
+	  "profileAssociations": {
+	    "workspaces": {
+	      "`+uriA+`": "__default__profile__",
+	      "`+uriB+`": "__default__profile__"
+	    }
+	  },
+	  "windowsState": { "openedWindows": [] }
+	}`), discardLog(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disc := cdp.NewDiscovery("127.0.0.1:1", make(chan cdp.Event, 1), discardLog(), 50)
+
+	// No planner: every workspace reports 0 sessions.
+	m := &Mirror{log: discardLog(), disc: disc, wsStore: st}
+	list, err := m.currentWorkspaces()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range list {
+		if w.Sessions != 0 {
+			t.Fatalf("no planner, but %q reports %d sessions", w.URI, w.Sessions)
+		}
+	}
+
+	// With a planner, the active-session count rides along (two sessions in
+	// A, one in B; the URI case differs from the planner's stored key).
+	planner := shutdown.NewPlanner(time.Second, nil)
+	planner.HookEvent("SessionStart", "session-a", uriA)
+	planner.HookEvent("SessionStart", "session-b", strings.ToUpper(uriA)) // case variant, same workspace
+	planner.HookEvent("SessionStart", "session-c", uriB)
+	m.planner = planner
+	list, err = m.currentWorkspaces()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sessionsOf(list, uriA) != 2 {
+		t.Fatalf("sessions(%q) = %d, want 2", uriA, sessionsOf(list, uriA))
+	}
+	if sessionsOf(list, uriB) != 1 {
+		t.Fatalf("sessions(%q) = %d, want 1", uriB, sessionsOf(list, uriB))
+	}
+}
+
+// sessionsOf returns the session count carried by the workspace with the
+// given URI (-1 when absent; SameURI semantics).
+func sessionsOf(ws []workspaces.Workspace, uri string) int {
+	for _, w := range ws {
+		if workspaces.SameURI(w.URI, uri) {
+			return w.Sessions
+		}
+	}
+	return -1
 }
 
 // freeAddr returns a free 127.0.0.1 TCP address for the test server.

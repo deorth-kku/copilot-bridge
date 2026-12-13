@@ -153,6 +153,26 @@ func (p *Planner) DropWorkspace(workspace string) []string {
 	return dropped
 }
 
+// ActiveCounts returns the number of tracked (still running) sessions per
+// workspace URI, keyed by the URI exactly as the planner stores it (the
+// storage.json key format the hook side resolves). Sessions whose workspace
+// is unknown (the "" bucket) are omitted — they belong to no workspace the
+// workspaces page lists. The keys are case-folded so a caller matching them
+// against a workspace list needs only a case-insensitive compare (the same
+// SameURI semantics DropWorkspace uses).
+func (p *Planner) ActiveCounts() map[string]int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make(map[string]int, len(p.active))
+	for _, ws := range p.active {
+		if ws == "" {
+			continue
+		}
+		out[strings.ToLower(ws)]++
+	}
+	return out
+}
+
 // TrackedWorkspaces returns the distinct workspace URIs the tracked
 // sessions belong to. Sessions whose workspace is unknown are omitted —
 // they can never be dropped by workspace, so a caller watching for closed

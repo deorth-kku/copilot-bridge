@@ -45,6 +45,16 @@ func (m *Mirror) handleHook(w http.ResponseWriter, r *http.Request) {
 	}
 	m.log.Info("hook event", "name", ev.Name, "session", ev.SessionID)
 	m.planner.HookEvent(ev.Name, ev.SessionID, workspace)
+	// The event may have changed the active-session set the workspaces page
+	// shows per workspace: signal the publish loop to recompute and push the
+	// list. Only when a workspaces tab is actually watching (the recompute
+	// probes the live windows over CDP); the fallback tick covers the rest.
+	if m.wsPageClients() > 0 {
+		select {
+		case m.wsRefresh <- struct{}{}:
+		default:
+		}
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.MarshalWrite(w, map[string]any{"ok": true, "mirror": mirrorURLFor(r, ws, matched)})
 }

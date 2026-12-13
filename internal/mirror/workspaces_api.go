@@ -99,7 +99,10 @@ func (m *Mirror) resolveWindowURI(uri string) (string, bool) {
 // currentWorkspaces returns the workspace list to show: the known
 // workspaces (hot-reloaded storage.json) with the live open state
 // overlaid from CDP, so the open flags follow the actual windows instead
-// of storage.json's lagging windowsState.
+// of storage.json's lagging windowsState. The active-session count of each
+// workspace is stamped on from the shutdown planner's tracked set (nil /
+// empty when no planner is configured), so the workspaces page can show how
+// many sessions run in each open workspace.
 func (m *Mirror) currentWorkspaces() ([]workspaces.Workspace, error) {
 	var known []workspaces.Workspace
 	var err error
@@ -111,7 +114,11 @@ func (m *Mirror) currentWorkspaces() ([]workspaces.Workspace, error) {
 			return nil, err
 		}
 	}
-	return workspaces.Overlay(known, m.liveWorkspaces()), nil
+	list := workspaces.Overlay(known, m.liveWorkspaces())
+	if m.planner != nil {
+		list = workspaces.OverlaySessions(list, m.planner.ActiveCounts())
+	}
+	return list, nil
 }
 
 // sendWorkspaces queues the current CDP-overlaid workspace list for one
@@ -165,14 +172,15 @@ func (m *Mirror) refreshWorkspaces() {
 
 // equalWorkspaces reports whether two workspace lists are identical (same
 // entries in the same order; Name/Path/Remote derive from the URI, so URI
-// + Open + LastActive + Window fully describe an entry — Window must be
-// compared so a window that restarts (new CDP id) reaches the page).
+// + Open + LastActive + Window + Sessions fully describe an entry — Window
+// must be compared so a window that restarts (new CDP id) reaches the page,
+// and Sessions so a session starting/stopping reaches the page).
 func equalWorkspaces(a, b []workspaces.Workspace) bool {
 	if len(a) != len(b) {
 		return false
 	}
 	for i := range a {
-		if a[i].URI != b[i].URI || a[i].Open != b[i].Open || a[i].LastActive != b[i].LastActive || a[i].Window != b[i].Window {
+		if a[i].URI != b[i].URI || a[i].Open != b[i].Open || a[i].LastActive != b[i].LastActive || a[i].Window != b[i].Window || a[i].Sessions != b[i].Sessions {
 			return false
 		}
 	}

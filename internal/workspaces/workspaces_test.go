@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -199,6 +200,50 @@ func TestSameURI(t *testing.T) {
 	}
 	if SameURI("", "file:///c%3A/a") {
 		t.Error("empty window URI must not match")
+	}
+}
+
+func TestOverlaySessions(t *testing.T) {
+	known, err := List(writeFixture(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Counts keyed by the storage.json URI format (Workspace.URI). The e:\
+	// entry uses a different drive-letter case on purpose: the match must be
+	// case-insensitive (SameURI semantics).
+	counts := map[string]int{
+		"file:///c%3A/Users/user0/copilot-bridge":           2,
+		"file:///E%3A/":                                     1,
+		"vscode-remote://ssh-remote%2Bdebian/etc/dnsmasq.d": 1,
+		"file:///c%3A/Users/user0/unknown":                  5, // not a known workspace: ignored
+	}
+	got := OverlaySessions(known, counts)
+	if len(got) != len(known) {
+		t.Fatalf("OverlaySessions changed the length: %d -> %d", len(known), len(got))
+	}
+	// Look each workspace up by its OWN URI (no fragile literals): the count
+	// must land on the entry whose URI the counts key matches case-insensitively.
+	want := map[string]int{}
+	for uri, n := range counts {
+		want[strings.ToLower(uri)] = n
+	}
+	for _, w := range got {
+		wantN := want[strings.ToLower(w.URI)]
+		if w.Sessions != wantN {
+			t.Errorf("workspace %q sessions = %d, want %d", w.URI, w.Sessions, wantN)
+		}
+	}
+	// The unknown-workspace count must not have created an entry.
+	if len(got) != 3 {
+		t.Fatalf("got %d workspaces, want 3 (unknown URI must not appear)", len(got))
+	}
+	// An empty count map leaves every workspace at 0 (no stale value from the
+	// previous call).
+	got = OverlaySessions(known, nil)
+	for _, w := range got {
+		if w.Sessions != 0 {
+			t.Errorf("nil counts must leave %q at 0, got %d", w.URI, w.Sessions)
+		}
 	}
 }
 

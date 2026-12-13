@@ -38,6 +38,10 @@ type Workspace struct {
 	Window string `json:"window,omitempty"`
 	// LastActive reports whether this is the last active workspace.
 	LastActive bool `json:"lastActive,omitempty"`
+	// Sessions is the number of agent sessions currently tracked as running
+	// for this workspace (the shutdown planner's active set). 0 (and
+	// omitted from the JSON) when none.
+	Sessions int `json:"sessions,omitempty"`
 }
 
 // storage is the subset of storage.json that List reads.
@@ -134,6 +138,27 @@ func Overlay(known []Workspace, live map[string]string) []Workspace {
 		out = append(out, ws)
 	}
 	sortWorkspaces(out)
+	return out
+}
+
+// OverlaySessions stamps the active-session count onto each workspace from
+// the per-workspace count map. The map is keyed by workspace URI exactly as
+// the session tracker stores it (the storage.json key format), so the match
+// is case-insensitive on the URI (SameURI semantics — Windows drive letters
+// may differ in case between the two sources). Workspaces absent from the
+// map get Sessions == 0. The list is updated in place and returned (it is
+// the caller's freshly built overlay, so mutating it is safe); every entry
+// is assigned, so calling it again with different counts never leaves a
+// stale value behind.
+func OverlaySessions(out []Workspace, counts map[string]int) []Workspace {
+	// Lowercase the map keys once so the per-row lookup is a plain map hit.
+	lower := make(map[string]int, len(counts))
+	for uri, n := range counts {
+		lower[strings.ToLower(uri)] = n
+	}
+	for i := range out {
+		out[i].Sessions = lower[strings.ToLower(out[i].URI)]
+	}
 	return out
 }
 

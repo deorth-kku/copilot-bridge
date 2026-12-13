@@ -46,6 +46,9 @@
   .dot { width: 7px; height: 7px; border-radius: 50%; background: #54b054; flex: 0 0 auto; }
   .name { font-size: 13px; white-space: nowrap; flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   .badge { color: #f8f8f8; background: #616161; white-space: nowrap; font-size: 11px; line-height: 15px; padding: 0 5px; border-radius: 2px; }
+  /* Active-session count badge: green accent (the "running" colour, matching
+     the open-workspace dot) so it reads as live activity next to the name. */
+  .badge.sess { color: #b8e0b8; background: rgba(84, 176, 84, 0.18); }
   .status { order: 3; color: #9d9d9d; white-space: nowrap; font-size: 12px; margin-left: auto; }
   .row.err .status { color: #f85149; }
   .path { order: 4; color: #9d9d9d; flex: 1 1 100%; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

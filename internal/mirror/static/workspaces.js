@@ -69,6 +69,7 @@
         (w.open ? '<span class="dot"></span>' : '') +
         '<span class="name">' + esc(w.name) + '</span>' +
         (w.remote ? '<span class="badge">' + esc(w.remote) + '</span>' : '') +
+        (w.sessions > 0 ? '<span class="badge sess" title="' + w.sessions + ' active session' + (w.sessions > 1 ? 's' : '') + '">' + w.sessions + '</span>' : '') +
         '<span class="status"></span>' +
         '<span class="path">' + esc(w.path || w.uri) + '</span>' +
         '</div>';

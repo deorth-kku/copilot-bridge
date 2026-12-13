@@ -1,6 +1,7 @@
 package shutdown
 
 import (
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -276,5 +277,33 @@ func TestTrackedWorkspaces(t *testing.T) {
 	}
 	if !seen[wsA] || !seen[wsB] {
 		t.Fatalf("TrackedWorkspaces() = %v, want %s and %s", got, wsA, wsB)
+	}
+}
+
+func TestPlannerActiveCounts(t *testing.T) {
+	p := newTestPlanner(t, &atomic.Int32{})
+	p.HookEvent("SessionStart", sessA, wsA)
+	p.HookEvent("SessionStart", sessB, wsA) // two sessions, one workspace
+	p.HookEvent("SessionStart", "session-c", wsB)
+	p.HookEvent("SessionStart", "session-d", "") // unknown workspace: omitted
+	got := p.ActiveCounts()
+	if got[strings.ToLower(wsA)] != 2 {
+		t.Fatalf("ActiveCounts()[wsA] = %d, want 2", got[strings.ToLower(wsA)])
+	}
+	if got[strings.ToLower(wsB)] != 1 {
+		t.Fatalf("ActiveCounts()[wsB] = %d, want 1", got[strings.ToLower(wsB)])
+	}
+	if len(got) != 2 {
+		t.Fatalf("ActiveCounts() = %v, want exactly the 2 known workspaces", got)
+	}
+	// A session that stops leaves its workspace's count.
+	p.HookEvent("Stop", sessA, wsA)
+	got = p.ActiveCounts()
+	if got[strings.ToLower(wsA)] != 1 {
+		t.Fatalf("ActiveCounts()[wsA] after one stop = %d, want 1", got[strings.ToLower(wsA)])
+	}
+	// Keys are case-folded so a caller can match them case-insensitively.
+	if _, ok := got[strings.ToUpper(wsA)]; ok {
+		t.Fatal("ActiveCounts keys must be case-folded, found an upper-case key")
 	}
 }
