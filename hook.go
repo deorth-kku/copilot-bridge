@@ -60,6 +60,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/exp/collection/set"
 )
 
 // hookMaxBody caps the payload read from stdin (hook payloads are small
@@ -684,7 +686,7 @@ func recentToolRounds(path string, n int) ([][]transcriptCall, error) {
 	}
 	defer f.Close()
 	sc := newReverseScanner(f)
-	col := roundCollector{seen: make(map[string]bool)}
+	col := roundCollector{seen: set.Set[string]{}}
 	var rounds [][]transcriptCall
 	for len(rounds) < n {
 		line, ok := sc.Scan()
@@ -793,7 +795,7 @@ func (s *reverseScanner) Scan() ([]byte, bool) {
 // flushed as one round keyed by that turn's id. An older shape is also
 // handled: metadata.toolCallRounds entries with "toolCalls":[...] arrays.
 type roundCollector struct {
-	seen    map[string]bool             // toolCallIds already recorded
+	seen    set.Set[string]             // toolCallIds already recorded
 	byTurn  map[string][]transcriptCall // turnId -> calls, insertion ordered
 	order   []string                    // turnIds, first-seen order (newest first)
 	pending []transcriptCall            // calls seen before the turn_start that owns them (newest first)
@@ -846,10 +848,10 @@ func (c *roundCollector) appendEvent(line []byte) {
 		return
 	}
 	if id := ev.Data.ToolCallId; id != "" {
-		if c.seen[id] {
+		if c.seen.Contains(id) {
 			return
 		}
-		c.seen[id] = true
+		c.seen.Insert(id)
 	}
 	c.pending = append(c.pending, transcriptCall{Name: ev.Data.ToolName, Arguments: canonicalArgs(ev.Data.ToolName, ev.Data.Arguments)})
 }

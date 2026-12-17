@@ -5,6 +5,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/exp/collection/set"
 )
 
 // Fictional session ids and workspace URIs (fixtures must not contain real
@@ -271,11 +273,8 @@ func TestTrackedWorkspaces(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("TrackedWorkspaces() = %v, want the 2 distinct URIs", got)
 	}
-	seen := make(map[string]bool, len(got))
-	for _, uri := range got {
-		seen[uri] = true
-	}
-	if !seen[wsA] || !seen[wsB] {
+	seen := set.Of(got...)
+	if !seen.Contains(wsA) || !seen.Contains(wsB) {
 		t.Fatalf("TrackedWorkspaces() = %v, want %s and %s", got, wsA, wsB)
 	}
 }

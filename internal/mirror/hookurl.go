@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/exp/collection/set"
 	"golang.org/x/sync/errgroup"
 
 	"copilot-bridge/internal/sshconfig"
@@ -122,12 +123,12 @@ func (m *Mirror) matchSSHHostByIP(ip string) (string, bool) {
 	}
 	type pair struct{ name, alias string }
 	var pairs []pair
-	seen := map[string]bool{}
+	seen := set.Set[string]{}
 	for _, e := range cfg.Entries {
-		if e.HostName == "" || seen[e.HostName] {
+		if e.HostName == "" || seen.Contains(e.HostName) {
 			continue
 		}
-		seen[e.HostName] = true
+		seen.Insert(e.HostName)
 		if nameIP := net.ParseIP(e.HostName); nameIP != nil {
 			if nameIP.Equal(peer) {
 				return e.Host, true

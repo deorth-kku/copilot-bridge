@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/go4org/hashtriemap"
+	"golang.org/x/exp/collection/set"
 	"golang.org/x/sync/singleflight"
 
 	"copilot-bridge/internal/config"
@@ -92,7 +93,7 @@ func (l *Loader) UnloadOthers() bool { return l.unloadOthers }
 // server, the loader GETs /models to discover which models are actually
 // loaded, then unloads those (excluding the target model). It is nil
 // (or empty) otherwise.
-func (l *Loader) Load(m config.Model, others map[string]struct{}) {
+func (l *Loader) Load(m config.Model, others set.Set[string]) {
 	// The load endpoint is relative to the server ROOT, not to baseUrl:
 	// baseUrl http://abc.com/v1 -> POST http://abc.com/models/load
 	u, err := url.Parse(m.BaseURL)

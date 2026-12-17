@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/exp/collection/set"
+
 	"copilot-bridge/internal/config"
 )
 
@@ -283,10 +285,7 @@ func TestLoadUnloadsOthers(t *testing.T) {
 
 	// Two BaseURLs pointing to the same server root (deduped in main.go by
 	// BaseURL, but here we test the loader directly with both).
-	others := map[string]struct{}{
-		srv.URL:         {},
-		srv.URL + "/v1": {},
-	}
+	others := set.Of(srv.URL, srv.URL+"/v1")
 	m := config.Model{ID: "target", BaseURL: srv.URL}
 
 	// Enabled: queries /models, unloads only loaded models (other1, other2),

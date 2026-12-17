@@ -15,6 +15,8 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+
+	"golang.org/x/exp/collection/set"
 )
 
 // Workspace is one entry of VS Code's known-workspaces list.
@@ -74,9 +76,9 @@ func List(storagePath string) ([]Workspace, error) {
 	if err := json.UnmarshalRead(f, &st); err != nil {
 		return nil, fmt.Errorf("parse %s: %w", storagePath, err)
 	}
-	open := make(map[string]bool, len(st.WindowsState.OpenedWindows))
+	open := make(set.Set[string], len(st.WindowsState.OpenedWindows))
 	for _, w := range st.WindowsState.OpenedWindows {
-		open[w.Folder] = true
+		open.Insert(w.Folder)
 	}
 	last := st.WindowsState.LastActiveWindow.Folder
 
@@ -86,7 +88,7 @@ func List(storagePath string) ([]Workspace, error) {
 		if !ok {
 			continue
 		}
-		ws.Open = open[uri]
+		ws.Open = open.Contains(uri)
 		ws.LastActive = uri == last
 		out = append(out, ws)
 	}

@@ -3,6 +3,8 @@ package mirror
 import (
 	"strings"
 
+	"golang.org/x/exp/collection/set"
+
 	"copilot-bridge/internal/workspaces"
 )
 
@@ -50,10 +52,10 @@ func (m *Mirror) pruneObservation(tracked []string, live map[string]string) {
 		}
 		return false
 	}
-	seen := make(map[string]struct{}, len(tracked))
+	seen := make(set.Set[string], len(tracked))
 	for _, uri := range tracked {
 		key := strings.ToLower(uri)
-		seen[key] = struct{}{}
+		seen.Insert(key)
 		if isLive(uri) {
 			delete(m.sessMiss, key)
 			continue
@@ -71,7 +73,7 @@ func (m *Mirror) pruneObservation(tracked []string, live map[string]string) {
 	// Forget workspaces that are no longer tracked: a stale count would let
 	// the next single miss end the sessions of a freshly started one.
 	for key := range m.sessMiss {
-		if _, ok := seen[key]; !ok {
+		if !seen.Contains(key) {
 			delete(m.sessMiss, key)
 		}
 	}

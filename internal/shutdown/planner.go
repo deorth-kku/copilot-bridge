@@ -5,6 +5,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"golang.org/x/exp/collection/set"
 )
 
 // subagentStop is the hook event name for a subagent finishing. It is
@@ -180,17 +182,17 @@ func (p *Planner) ActiveCounts() map[string]int {
 func (p *Planner) TrackedWorkspaces() []string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	seen := make(map[string]struct{}, len(p.active))
+	seen := make(set.Set[string], len(p.active))
 	out := make([]string, 0, len(p.active))
 	for _, ws := range p.active {
 		if ws == "" {
 			continue
 		}
 		key := strings.ToLower(ws)
-		if _, ok := seen[key]; ok {
+		if seen.Contains(key) {
 			continue
 		}
-		seen[key] = struct{}{}
+		seen.Insert(key)
 		out = append(out, ws)
 	}
 	return out

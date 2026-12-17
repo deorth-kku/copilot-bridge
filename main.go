@@ -15,6 +15,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/exp/collection/set"
+
 	"copilot-bridge/internal/cdp"
 	"copilot-bridge/internal/config"
 	"copilot-bridge/internal/loader"
@@ -181,16 +183,16 @@ func processEvent(ev cdp.Event, store *config.Store, ld *loader.Loader, log *slo
 	// llama.cpp server (deduped by BaseURL) so Load can query GET /models
 	// on each to discover which models are actually loaded, then unload
 	// those before loading this one.
-	var others map[string]struct{}
+	var others set.Set[string]
 	if ld.UnloadOthers() {
-		others = make(map[string]struct{})
+		others = set.Set[string]{}
 		for _, om := range store.Load().Models {
-			if _, ok := others[om.BaseURL]; ok ||
+			if others.Contains(om.BaseURL) ||
 				(om.ID == m.ID && om.BaseURL == m.BaseURL) ||
 				om.Optimization != "llama.cpp" {
 				continue
 			}
-			others[om.BaseURL] = struct{}{}
+			others.Insert(om.BaseURL)
 		}
 	}
 	// Async: Load does a blocking HTTP POST (up to the client timeout).

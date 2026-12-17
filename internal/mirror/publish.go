@@ -6,6 +6,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/exp/collection/set"
+
 	"copilot-bridge/internal/cdp"
 )
 
@@ -32,28 +34,28 @@ func (m *Mirror) publishLoop(ctx context.Context) {
 	defer healthTicker.Stop()
 	// subs tracks which sessions the hub is subscribed to. Only the
 	// publish-loop goroutine touches it, so no lock is needed.
-	subs := make(map[*cdp.Session]struct{})
+	subs := make(set.Set[*cdp.Session])
 	for {
 		wins := m.disc.Windows()
 		groups := m.groupClients(wins)
 		// Subscribe the hub to exactly the sessions of the watched windows
 		// (the default window is always watched, even with no clients).
-		watched := make(map[*cdp.Session]struct{}, len(groups))
+		watched := make(set.Set[*cdp.Session], len(groups))
 		for winID := range groups {
 			if s := m.disc.SessionForID(winID); s != nil {
-				watched[s] = struct{}{}
+				watched.Insert(s)
 			}
 		}
 		for s := range subs {
-			if _, ok := watched[s]; !ok {
+			if !watched.Contains(s) {
 				m.hub.remove(s.MirrorWake())
-				delete(subs, s)
+				subs.Delete(s)
 			}
 		}
 		for s := range watched {
-			if _, ok := subs[s]; !ok {
+			if !subs.Contains(s) {
 				m.hub.add(s.MirrorWake())
-				subs[s] = struct{}{}
+				subs.Insert(s)
 			}
 		}
 		select {
