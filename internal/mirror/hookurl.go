@@ -5,21 +5,21 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
-
-	"golang.org/x/exp/collection/set"
-	"golang.org/x/sync/errgroup"
+	"sync"
 
 	"copilot-bridge/internal/sshconfig"
 	"copilot-bridge/internal/workspaces"
 )
 
 // hookWorkspace resolves the workspace a hook event belongs to: the machine
-// from the request's source IP (loopback is the local machine; any other IP
-// is matched against the ssh client config by forward-resolving every
-// HostName and comparing the addresses — the same config VS Code uses for
-// its ssh-remote workspaces), then the workspace whose root path equals the
-// payload's cwd on that machine. matched is false when nothing qualifies (an
+// from the request's source IP (loopback and any address bound to a local
+// interface are the local machine; any other IP is matched against the ssh
+// client config by forward-resolving every HostName and comparing the
+// addresses — the same config VS Code uses for its ssh-remote workspaces),
+// then the workspace whose root path equals the payload's cwd on that
+// machine. matched is false when nothing qualifies (an
 // empty cwd, an unreadable ssh config, or a path outside every known
 // workspace).
 //
@@ -36,7 +36,8 @@ func (m *Mirror) hookWorkspace(r *http.Request, cwd string) (workspaces.Workspac
 		peerIP = h
 	}
 	remoteHost := ""
-	if ip := net.ParseIP(peerIP); ip == nil || !ip.IsLoopback() {
+	ip := net.ParseIP(peerIP)
+	if ip != nil && !ip.IsLoopback() && !IsLocalIP(ip) {
 		if h, ok := m.matchSSHHostByIP(r.Context(), peerIP); ok {
 			remoteHost = h
 		}
@@ -48,6 +49,28 @@ func (m *Mirror) hookWorkspace(r *http.Request, cwd string) (workspaces.Workspac
 	}
 	m.log.Info("hook: mirror url", "peer", peer, "host", remoteHost, "uri", ws.URI)
 	return ws, true
+}
+
+func IsLocalIP(ip net.IP) bool {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return false
+	}
+
+	for _, addr := range addrs {
+		var localIP net.IP
+		switch v := addr.(type) {
+		case *net.IPNet:
+			localIP = v.IP
+		case *net.IPAddr:
+			localIP = v.IP
+		}
+
+		if localIP != nil && localIP.Equal(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 // hookMirrorURL resolves the workspace a hook event belongs to and formats
@@ -91,11 +114,11 @@ func requestBase(r *http.Request) string {
 	return scheme + "://" + host
 }
 
-// resolveHost resolves a host name to its addresses (the whole batch is
-// capped at 2s by the caller). It is a package variable so tests can stub
-// it (a real lookup depends on the machine's DNS, which tests must not
-// touch).
-var resolveHost = net.DefaultResolver.LookupHost
+// resolveIP resolves a host name to its addresses. Lookups inherit the
+// request context, so they end when the client disconnects. It is a package
+// variable so tests can stub it (a real lookup depends on the machine's
+// DNS, which tests must not touch).
+var resolveIP = net.DefaultResolver.LookupIP
 
 // matchSSHHostByIP identifies the machine a hook request came from by
 // forward-resolving every HostName of the ssh client config and comparing
@@ -120,51 +143,45 @@ func (m *Mirror) matchSSHHostByIP(ctx context.Context, ip string) (string, bool)
 	if peer == nil {
 		return "", false
 	}
-	type pair struct{ name, alias string }
-	var pairs []pair
-	seen := set.Set[string]{}
-	for _, e := range cfg.Entries {
-		if e.HostName == "" || seen.Contains(e.HostName) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	ch := make(chan lookupResult, len(cfg.Entries))
+
+	var wg sync.WaitGroup
+	for _, entry := range cfg.Entries {
+		if entry.HostName == "" {
 			continue
 		}
-		seen.Insert(e.HostName)
-		if nameIP := net.ParseIP(e.HostName); nameIP != nil {
-			if nameIP.Equal(peer) {
-				return e.Host, true
-			}
-			continue
-		}
-		pairs = append(pairs, pair{e.HostName, e.Host})
-	}
-	if len(pairs) == 0 {
-		return "", false
-	}
-	g, _ := errgroup.WithContext(ctx)
-	// hits[i] is written by exactly one goroutine; Wait makes it visible.
-	hits := make([]bool, len(pairs))
-	for i, p := range pairs {
-		g.Go(func() error {
-			addrs, err := resolveHost(ctx, p.name)
-			if err != nil {
-				return nil // one unresolvable name must not fail the rest
-			}
-			for _, a := range addrs {
-				if ra := net.ParseIP(a); ra != nil && ra.Equal(peer) {
-					hits[i] = true
-					break
-				}
-			}
-			return nil
+		wg.Go(func() {
+			m.log.Debug("send query", "hostname", entry.HostName)
+			ips, err := resolveIP(ctx, "ip", entry.HostName)
+			ch <- lookupResult{entry.Host, entry.HostName, ips, err}
 		})
 	}
-	_ = g.Wait()
-	// Scan in config order so the result doesn't depend on resolve order.
-	for i := range pairs {
-		if hits[i] {
-			return pairs[i].alias, true
+	go func() {
+		wg.Wait()
+		close(ch)
+	}()
+	for re := range ch {
+		if re.err != nil {
+			m.log.Warn("failed to lookup hostname", "hostname", re.hostname, "err", re.err)
+			continue
 		}
+		if slices.ContainsFunc(re.ips, peer.Equal) {
+			m.log.Debug("matched hostname", "hostname", re.hostname, "ip", peer)
+			return re.host, true
+		}
+		m.log.Debug("unmatched host", "hostname", re.hostname, "ip", peer)
 	}
+
 	return "", false
+}
+
+type lookupResult struct {
+	host     string
+	hostname string
+	ips      []net.IP
+	err      error
 }
 
 // knownWorkspaces returns the in-memory workspace list (the hot-reloaded
