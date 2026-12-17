@@ -17,6 +17,7 @@ import (
 
 	"copilot-bridge/internal/cdp"
 	"copilot-bridge/internal/shutdown"
+	"copilot-bridge/internal/sshconfig"
 	"copilot-bridge/internal/workspaces"
 )
 
@@ -106,7 +107,8 @@ func TestHookMirrorURL(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	m := &Mirror{log: discardLog(), storagePath: storagePath, sshConfigPath: sshPath, wsStore: st}
+	sshStore := sshconfig.NewStore(sshPath, discardLog())
+	m := &Mirror{log: discardLog(), storagePath: storagePath, sshStore: sshStore, wsStore: st}
 
 	localURI := "file:///c%3A/Users/tester/demo"
 	remoteURI := "vscode-remote://ssh-remote%2Balpha/home/tester/demo"

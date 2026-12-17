@@ -9,7 +9,6 @@ import (
 	"strings"
 	"sync"
 
-	"copilot-bridge/internal/sshconfig"
 	"copilot-bridge/internal/workspaces"
 )
 
@@ -126,17 +125,17 @@ var resolveIP = net.DefaultResolver.LookupIP
 // itself a literal IP is compared without resolving). The reverse way
 // around — PTR records of the source IP — is deliberately NOT used: LAN
 // machines rarely have them, while the config names resolve through the
-// same DNS the ssh client itself uses. The ssh config is loaded fresh on
-// every hook event (events are rare and the file is small). An unreadable
-// or missing config means no match (the caller falls back to the local
-// machine); names whose resolution fails simply don't match.
+// same DNS the ssh client itself uses. The ssh config comes from the
+// hot-reloaded store (fsnotify + atomic.Pointer), so hook events never
+// pay a file read. A missing store or an empty snapshot (config missing
+// or unreadable so far) means the caller falls back to the local machine;
+// names whose resolution fails simply don't match.
 func (m *Mirror) matchSSHHostByIP(ctx context.Context, ip string) (string, bool) {
-	if m.sshConfigPath == "" {
+	if m.sshStore == nil {
 		return "", false
 	}
-	cfg, err := sshconfig.Load(m.sshConfigPath)
-	if err != nil {
-		m.log.Warn("hook: ssh config unreadable", "path", m.sshConfigPath, "err", err)
+	cfg := m.sshStore.Load()
+	if cfg == nil {
 		return "", false
 	}
 	peer := net.ParseIP(ip)

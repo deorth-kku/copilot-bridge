@@ -27,6 +27,7 @@ import (
 
 	"copilot-bridge/internal/cdp"
 	"copilot-bridge/internal/shutdown"
+	"copilot-bridge/internal/sshconfig"
 	"copilot-bridge/internal/workspaces"
 )
 
@@ -41,10 +42,12 @@ type Mirror struct {
 	// storagePath is the VS Code globalStorage storage.json the workspaces
 	// page lists.
 	storagePath string
-	// sshConfigPath is the SSH client config (~/.ssh/config) the hook
-	// endpoint uses to map a remote request's source host to a machine
-	// (empty = no remote identification).
-	sshConfigPath string
+	// sshStore is the hot-reloaded SSH client config (~/.ssh/config) the
+	// hook endpoint uses to map a remote request's source host to a machine
+	// (atomic snapshot + fsnotify, like settings.json). Nil when disabled.
+	// A missing/unreadable config leaves the snapshot empty until the file
+	// appears or changes (the watcher then picks it up).
+	sshStore *sshconfig.Store
 	// opener launches workspaces through the code CLI (workspaces page).
 	opener *workspaces.Opener
 	// wsStore is the hot-reloaded workspace list (storage.json, watched like
@@ -277,21 +280,20 @@ func lanIP() string {
 // sshConfigPath backs the hook endpoint's remote-machine identification.
 func New(disc *cdp.Discovery, log *slog.Logger, addr string, selectors []string, window, storagePath, codePath, sshConfigPath string) *Mirror {
 	m := &Mirror{
-		disc:          disc,
-		log:           log,
-		addr:          addr,
-		selectors:     selectors,
-		window:        window,
-		storagePath:   storagePath,
-		sshConfigPath: sshConfigPath,
-		opener:        workspaces.NewOpener(codePath, log),
-		fallback:      1 * time.Second,
-		snaps:         make(map[string]*snapState),
-		hub:           newWakeHub(),
-		refreshNow:    make(chan struct{}, 1),
-		wsRefresh:     make(chan struct{}, 1),
-		toggleTimes:   make(map[string]time.Time),
-		sessMiss:      make(map[string]int),
+		disc:        disc,
+		log:         log,
+		addr:        addr,
+		selectors:   selectors,
+		window:      window,
+		storagePath: storagePath,
+		opener:      workspaces.NewOpener(codePath, log),
+		fallback:    1 * time.Second,
+		snaps:       make(map[string]*snapState),
+		hub:         newWakeHub(),
+		refreshNow:  make(chan struct{}, 1),
+		wsRefresh:   make(chan struct{}, 1),
+		toggleTimes: make(map[string]time.Time),
+		sessMiss:    make(map[string]int),
 		upgrader: websocket.Upgrader{
 			// Local-only tool; accept any origin (127.0.0.1 / localhost).
 			CheckOrigin: func(*http.Request) bool { return true },
@@ -319,6 +321,13 @@ func New(disc *cdp.Discovery, log *slog.Logger, addr string, selectors []string,
 		log.Warn("workspaces: initial list failed", "path", storagePath, "err", err)
 	} else {
 		m.wsStore = st
+	}
+	// The ssh config is loaded once up front, then hot-reloaded via
+	// fsnotify (like settings.json), so hook events never pay a file read.
+	// A missing/unreadable config is not fatal: the snapshot stays empty
+	// and the watcher picks the file up once it appears.
+	if sshConfigPath != "" {
+		m.sshStore = sshconfig.NewStore(sshConfigPath, log)
 	}
 	return m
 }
@@ -353,6 +362,12 @@ func (m *Mirror) Run(ctx context.Context) error {
 			// Non-fatal: the list stays at its initial snapshot and the
 			// HTTP API still serves it.
 			m.log.Error("start workspaces watcher", "err", err)
+		}
+	}
+	if m.sshStore != nil {
+		if err := m.sshStore.Watch(ctx); err != nil {
+			// Non-fatal: the config stays at its initial snapshot.
+			m.log.Error("start ssh config watcher", "err", err)
 		}
 	}
 
