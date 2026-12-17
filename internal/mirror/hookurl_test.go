@@ -1,6 +1,7 @@
 package mirror
 
 import (
+	"context"
 	"encoding/json/v2"
 	"errors"
 	"io"
@@ -48,13 +49,20 @@ func writeHookurlFixtures(t *testing.T) (storagePath, sshPath string) {
 	return storagePath, sshPath
 }
 
-// stubLookupHosts replaces the forward-DNS function for the test (a real
-// lookup depends on the machine's DNS, which tests must not touch).
-func stubLookupHosts(t *testing.T, names []string, err error) {
+// stubResolveHost replaces the name-resolution function for the test (a
+// real lookup depends on the machine's DNS, which tests must not touch).
+// addrs maps a host name to the addresses it resolves to; a missing name
+// (or a nil entry) fails to resolve.
+func stubResolveHost(t *testing.T, addrs map[string][]string) {
 	t.Helper()
-	orig := lookupHosts
-	lookupHosts = func(ip string) ([]string, error) { return names, err }
-	t.Cleanup(func() { lookupHosts = orig })
+	orig := resolveHost
+	resolveHost = func(ctx context.Context, name string) ([]string, error) {
+		if a, ok := addrs[name]; ok && a != nil {
+			return a, nil
+		}
+		return nil, errors.New("no such host: " + name)
+	}
+	t.Cleanup(func() { resolveHost = orig })
 }
 
 func TestMatchWorkspace(t *testing.T) {
@@ -102,8 +110,8 @@ func TestHookMirrorURL(t *testing.T) {
 		t.Fatalf("local: got %q", got)
 	}
 
-	// Remote request: the source IP forward-resolves to a known host.
-	stubLookupHosts(t, []string{"alpha.example"}, nil)
+	// Remote request: a config HostName resolves to the source IP.
+	stubResolveHost(t, map[string][]string{"alpha.example": {"192.0.2.1"}})
 	r2 := httptest.NewRequest(http.MethodPost, "/api/hook", nil)
 	r2.Host = "mirror.lan:9527"
 	r2.RemoteAddr = "192.0.2.1:54322"
@@ -113,7 +121,7 @@ func TestHookMirrorURL(t *testing.T) {
 
 	// Behind a reverse proxy: the forwarded headers carry the client's
 	// URL and IP.
-	stubLookupHosts(t, []string{"alpha.example"}, nil)
+	stubResolveHost(t, map[string][]string{"alpha.example": {"192.0.2.1"}})
 	r3 := httptest.NewRequest(http.MethodPost, "/api/hook", nil)
 	r3.Host = "127.0.0.1:9527"
 	r3.RemoteAddr = "127.0.0.1:54323"
@@ -124,8 +132,8 @@ func TestHookMirrorURL(t *testing.T) {
 		t.Fatalf("forwarded: got %q", got)
 	}
 
-	// DNS failure: treated as the local machine.
-	stubLookupHosts(t, nil, errors.New("no PTR record"))
+	// Resolution failure: treated as the local machine.
+	stubResolveHost(t, nil)
 	r4 := httptest.NewRequest(http.MethodPost, "/api/hook", nil)
 	r4.Host = "mirror.lan:9527"
 	r4.RemoteAddr = "192.0.2.1:54324"
@@ -147,7 +155,7 @@ func TestHandleHookMirrorEndToEnd(t *testing.T) {
 	disc := cdp.NewDiscovery("127.0.0.1:1", make(chan cdp.Event, 1), discardLog(), 50)
 	m := New(disc, discardLog(), "127.0.0.1:0", nil, "", storagePath, "", sshPath)
 	m.SetPlanner(shutdown.NewPlanner(time.Second, nil))
-	stubLookupHosts(t, []string{"alpha.example"}, nil)
+	stubResolveHost(t, map[string][]string{"alpha.example": {"192.0.2.1"}})
 
 	localURI := "file:///c%3A/Users/tester/demo"
 	remoteURI := "vscode-remote://ssh-remote%2Balpha/home/tester/demo"

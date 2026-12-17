@@ -1,9 +1,8 @@
 // Package sshconfig parses a minimal subset of the SSH client config
 // (~/.ssh/config): the Host/HostName pairs that let the bridge identify
-// which machine an incoming request came from. The request's source IP is
-// forward-DNS'd and the resulting host names are matched against the known
-// Host aliases and HostName values (the same config VS Code uses for its
-// ssh-remote workspaces).
+// which machine an incoming request came from. The caller forward-resolves
+// the HostName values and compares them with the request's source IP (the
+// same config VS Code uses for its ssh-remote workspaces).
 package sshconfig
 
 import (
@@ -75,24 +74,4 @@ func Load(path string) (*Config, error) {
 	return cfg, nil
 }
 
-// Match reports which machine (ssh Host alias) the given names identify.
-// The names are the forward-DNS results of the request's source IP; each is
-// compared case-insensitively against every entry's Host alias and
-// HostName. It returns the ssh Host alias of the first matching entry — the
-// identifier VS Code uses in its ssh-remote authority (e.g. "debian" for
-// ssh-remote+debian) — not the DNS name itself. ok is false when no name is
-// known.
-func (c *Config) Match(names []string) (string, bool) {
-	for _, n := range names {
-		n = strings.ToLower(strings.TrimSpace(n))
-		if n == "" {
-			continue
-		}
-		for _, e := range c.Entries {
-			if n == e.Host || (e.HostName != "" && n == e.HostName) {
-				return e.Host, true
-			}
-		}
-	}
-	return "", false
-}
+

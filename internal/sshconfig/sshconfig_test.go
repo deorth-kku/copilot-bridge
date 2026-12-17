@@ -35,8 +35,8 @@ func TestLoad(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Fold the entries the way Match does: the last entry for a Host
-	// pattern wins (a HostName line extends its block's patterns).
+	// Fold the entries: the last entry for a Host pattern wins (a
+	// HostName line extends its block's patterns).
 	byHost := map[string]string{}
 	for _, e := range cfg.Entries {
 		byHost[e.Host] = e.HostName
@@ -65,28 +65,3 @@ func TestLoadMissingFile(t *testing.T) {
 	}
 }
 
-func TestMatch(t *testing.T) {
-	cfg, err := Load(writeFixture(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	cases := []struct {
-		names []string
-		want  string
-		ok    bool
-	}{
-		{[]string{"alpha.example"}, "alpha", true},              // HostName -> its alias
-		{[]string{"ALPHA.EXAMPLE"}, "alpha", true},              // case-insensitive
-		{[]string{"beta"}, "beta", true},                        // alias itself
-		{[]string{"unrelated.example", "gamma"}, "gamma", true}, // first matching name wins
-		{[]string{"192.0.2.10"}, "solo", true},                  // numeric HostName -> its alias
-		{[]string{"unrelated.example"}, "", false},
-		{nil, "", false},
-	}
-	for _, c := range cases {
-		got, ok := cfg.Match(c.names)
-		if got != c.want || ok != c.ok {
-			t.Errorf("Match(%v) = (%q, %v), want (%q, %v)", c.names, got, ok, c.want, c.ok)
-		}
-	}
-}

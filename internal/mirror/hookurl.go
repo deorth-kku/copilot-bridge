@@ -8,17 +8,20 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/sync/errgroup"
+
 	"copilot-bridge/internal/sshconfig"
 	"copilot-bridge/internal/workspaces"
 )
 
 // hookWorkspace resolves the workspace a hook event belongs to: the machine
 // from the request's source IP (loopback is the local machine; any other IP
-// is forward-DNS'd and matched against the ssh client config's Host aliases
-// / HostName values — the same config VS Code uses for its ssh-remote
-// workspaces), then the workspace whose root path equals the payload's cwd
-// on that machine. matched is false when nothing qualifies (an empty cwd,
-// an unreadable ssh config, or a path outside every known workspace).
+// is matched against the ssh client config by forward-resolving every
+// HostName and comparing the addresses — the same config VS Code uses for
+// its ssh-remote workspaces), then the workspace whose root path equals the
+// payload's cwd on that machine. matched is false when nothing qualifies (an
+// empty cwd, an unreadable ssh config, or a path outside every known
+// workspace).
 //
 // The workspace is NOT resolved to a live window here: the shutdown
 // planner only needs the URI to end a session when its window closes, and
@@ -34,9 +37,7 @@ func (m *Mirror) hookWorkspace(r *http.Request, cwd string) (workspaces.Workspac
 	}
 	remoteHost := ""
 	if ip := net.ParseIP(peerIP); ip == nil || !ip.IsLoopback() {
-		if names, err := lookupHosts(peerIP); err != nil {
-			m.log.Debug("hook: forward DNS failed", "ip", peerIP, "err", err)
-		} else if h, ok := m.matchSSHHost(names); ok {
+		if h, ok := m.matchSSHHostByIP(peerIP); ok {
 			remoteHost = h
 		}
 	}
@@ -90,21 +91,23 @@ func requestBase(r *http.Request) string {
 	return scheme + "://" + host
 }
 
-// lookupHosts forward-resolves an IP to its host names (2s cap). It is a
-// package variable so tests can stub it (a real lookup depends on the
-// machine's DNS, which tests must not touch).
-var lookupHosts = func(ip string) ([]string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	return net.DefaultResolver.LookupHost(ctx, ip)
-}
+// resolveHost resolves a host name to its addresses (the whole batch is
+// capped at 2s by the caller). It is a package variable so tests can stub
+// it (a real lookup depends on the machine's DNS, which tests must not
+// touch).
+var resolveHost = net.DefaultResolver.LookupHost
 
-// matchSSHHost loads the ssh client config (fresh on every hook event: the
-// events are rare and the file is small, so no watcher is needed) and
-// reports which machine the given host names identify. An unreadable or
-// missing config means no match (the caller falls back to the local
-// machine).
-func (m *Mirror) matchSSHHost(names []string) (string, bool) {
+// matchSSHHostByIP identifies the machine a hook request came from by
+// forward-resolving every HostName of the ssh client config and comparing
+// the resulting addresses with the request's source IP (a HostName that is
+// itself a literal IP is compared without resolving). The reverse way
+// around — PTR records of the source IP — is deliberately NOT used: LAN
+// machines rarely have them, while the config names resolve through the
+// same DNS the ssh client itself uses. The ssh config is loaded fresh on
+// every hook event (events are rare and the file is small). An unreadable
+// or missing config means no match (the caller falls back to the local
+// machine); names whose resolution fails simply don't match.
+func (m *Mirror) matchSSHHostByIP(ip string) (string, bool) {
 	if m.sshConfigPath == "" {
 		return "", false
 	}
@@ -113,7 +116,57 @@ func (m *Mirror) matchSSHHost(names []string) (string, bool) {
 		m.log.Warn("hook: ssh config unreadable", "path", m.sshConfigPath, "err", err)
 		return "", false
 	}
-	return cfg.Match(names)
+	peer := net.ParseIP(ip)
+	if peer == nil {
+		return "", false
+	}
+	type pair struct{ name, alias string }
+	var pairs []pair
+	seen := map[string]bool{}
+	for _, e := range cfg.Entries {
+		if e.HostName == "" || seen[e.HostName] {
+			continue
+		}
+		seen[e.HostName] = true
+		if nameIP := net.ParseIP(e.HostName); nameIP != nil {
+			if nameIP.Equal(peer) {
+				return e.Host, true
+			}
+			continue
+		}
+		pairs = append(pairs, pair{e.HostName, e.Host})
+	}
+	if len(pairs) == 0 {
+		return "", false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	g, _ := errgroup.WithContext(ctx)
+	// hits[i] is written by exactly one goroutine; Wait makes it visible.
+	hits := make([]bool, len(pairs))
+	for i, p := range pairs {
+		g.Go(func() error {
+			addrs, err := resolveHost(ctx, p.name)
+			if err != nil {
+				return nil // one unresolvable name must not fail the rest
+			}
+			for _, a := range addrs {
+				if ra := net.ParseIP(a); ra != nil && ra.Equal(peer) {
+					hits[i] = true
+					break
+				}
+			}
+			return nil
+		})
+	}
+	_ = g.Wait()
+	// Scan in config order so the result doesn't depend on resolve order.
+	for i := range pairs {
+		if hits[i] {
+			return pairs[i].alias, true
+		}
+	}
+	return "", false
 }
 
 // knownWorkspaces returns the in-memory workspace list (the hot-reloaded
