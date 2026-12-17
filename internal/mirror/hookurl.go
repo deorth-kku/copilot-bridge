@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
 
 	"golang.org/x/exp/collection/set"
 	"golang.org/x/sync/errgroup"
@@ -38,7 +37,7 @@ func (m *Mirror) hookWorkspace(r *http.Request, cwd string) (workspaces.Workspac
 	}
 	remoteHost := ""
 	if ip := net.ParseIP(peerIP); ip == nil || !ip.IsLoopback() {
-		if h, ok := m.matchSSHHostByIP(peerIP); ok {
+		if h, ok := m.matchSSHHostByIP(r.Context(), peerIP); ok {
 			remoteHost = h
 		}
 	}
@@ -108,7 +107,7 @@ var resolveHost = net.DefaultResolver.LookupHost
 // every hook event (events are rare and the file is small). An unreadable
 // or missing config means no match (the caller falls back to the local
 // machine); names whose resolution fails simply don't match.
-func (m *Mirror) matchSSHHostByIP(ip string) (string, bool) {
+func (m *Mirror) matchSSHHostByIP(ctx context.Context, ip string) (string, bool) {
 	if m.sshConfigPath == "" {
 		return "", false
 	}
@@ -140,8 +139,6 @@ func (m *Mirror) matchSSHHostByIP(ip string) (string, bool) {
 	if len(pairs) == 0 {
 		return "", false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
 	g, _ := errgroup.WithContext(ctx)
 	// hits[i] is written by exactly one goroutine; Wait makes it visible.
 	hits := make([]bool, len(pairs))
